@@ -5,6 +5,9 @@ import { GatewayError } from "./errors.mjs";
 const CLOUD_PAN_API = "/spider/cloudpan/3";
 const DEFAULT_SEARCH_ENDPOINT = "https://so.252035.xyz/api/search";
 const VIDEO_EXTENSIONS = new Set(["mp4", "mkv", "mov", "m4v", "avi", "ts", "m2ts", "webm", "flv"]);
+const SUBTITLE_EXTENSIONS = new Set(["srt", "ass", "ssa", "vtt", "sub"]);
+const SUBTITLE_MAX_BYTES = 8 * 1024 * 1024;
+const SUBTITLE_FOLDER_PATTERN = /^(?:sub|subs|subtitle|subtitles|字幕|外挂字幕|中文字幕|双语字幕)$/iu;
 const PAN123_DOMAINS = new Set(["123pan.com", "www.123pan.com", "123684.com", "www.123684.com", "123865.com", "www.123865.com"]);
 const QUARK_DOMAINS = new Set(["pan.quark.cn"]);
 const QUARK_API_BASE = "https://drive-pc.quark.cn/1/clouddrive/";
@@ -278,7 +281,63 @@ async function listQuarkFolder(share, stoken, folderId, credentials, fetchValue)
   return files;
 }
 
-async function collectQuarkVideos(share, stoken, credentials, fetchValue, targetFileId) {
+function isSubtitleFileName(fileName) {
+  const ext = String(fileName || "").split(".").pop()?.toLowerCase() || "";
+  return SUBTITLE_EXTENSIONS.has(ext);
+}
+
+function stripFileExtension(fileName) {
+  const name = String(fileName || "").trim();
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(0, dot) : name;
+}
+
+function extractEpisodeMarker(fileName) {
+  const stem = stripFileExtension(fileName).toLowerCase();
+  const se = stem.match(/s(\d{1,2})\s*[._ -]*e(\d{1,4})/i);
+  if (se) return `s${Number(se[1])}e${Number(se[2])}`;
+  const ep = stem.match(/(?:^|[^a-z0-9])(?:ep?|第)\s*0*(\d{1,4})(?:\s*[集话話]|[^a-z0-9]|$)/i);
+  if (ep) return `e${Number(ep[1])}`;
+  return null;
+}
+
+function subtitleLanguageTag(fileName) {
+  const lower = String(fileName || "").toLowerCase();
+  if (/(?:chs|zh-hans|zh-cn|\.sc\.|简|双语)/u.test(lower)) return "zh-Hans";
+  if (/(?:cht|zh-hant|zh-tw|zh-hk|\.tc\.|繁)/u.test(lower)) return "zh-Hant";
+  if (/(?:zh|chi|zho|中文|国语)/u.test(lower)) return "zh";
+  if (/(?:^|[._ -])(?:en|eng|english)(?:$|[._ -])/i.test(lower)) return "en";
+  if (/(?:^|[._ -])(?:ja|jp|jpn|日)/u.test(lower)) return "ja";
+  return undefined;
+}
+
+export function matchQuarkSubtitlesForVideo(videoFile, siblingSubtitles, siblingVideoCount) {
+  if (!videoFile || !Array.isArray(siblingSubtitles) || siblingSubtitles.length === 0) return [];
+  const videoStem = stripFileExtension(videoFile.fileName).toLowerCase();
+  const videoEpisode = extractEpisodeMarker(videoFile.fileName);
+
+  const scored = [];
+  for (const sub of siblingSubtitles) {
+    const subStem = stripFileExtension(sub.fileName).toLowerCase();
+    let score = 0;
+    if (videoStem && (subStem === videoStem || subStem.startsWith(`${videoStem}.`) || subStem.startsWith(`${videoStem}_`) || subStem.startsWith(`${videoStem}-`) || subStem.startsWith(`${videoStem} `))) {
+      score = 100;
+    } else if (videoEpisode && extractEpisodeMarker(sub.fileName) === videoEpisode) {
+      score = 80;
+    } else if (siblingVideoCount <= 1) {
+      score = 50;
+    }
+    if (score > 0) {
+      const lang = subtitleLanguageTag(sub.fileName);
+      const chineseBonus = lang?.startsWith("zh") ? 10 : 0;
+      scored.push({ sub, score: score + chineseBonus, lang });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score || a.sub.fileName.localeCompare(b.sub.fileName));
+  return scored.slice(0, 8).map(({ sub, lang }) => ({ ...sub, lang }));
+}
+
+async function collectQuarkShareMedia(share, stoken, credentials, fetchValue, targetFileId) {
   const videos = [];
   const queue = [{ id: "0", prefix: "" }];
   const visited = new Set();
@@ -287,44 +346,158 @@ async function collectQuarkVideos(share, stoken, credentials, fetchValue, target
     if (visited.has(String(folder.id))) continue;
     visited.add(String(folder.id));
     const files = await listQuarkFolder(share, stoken, folder.id, credentials, fetchValue);
+    let matchedTarget = null;
+    const folderVideos = [];
+    const folderSubtitles = [];
+    const subtitleSubfolders = [];
     for (const file of files) {
       if (file?.dir === true || Number(file?.dir) === 1) {
-        queue.push({ id: file.fid, prefix: `${folder.prefix}${cleanText(file.file_name)}/` });
+        const dirName = cleanText(file.file_name);
+        queue.push({ id: file.fid, prefix: `${folder.prefix}${dirName}/` });
+        if (SUBTITLE_FOLDER_PATTERN.test(dirName)) {
+          subtitleSubfolders.push({ id: file.fid, name: dirName });
+        }
       } else if (
         file?.obj_category === "video"
         || VIDEO_EXTENSIONS.has(String(file?.file_name || "").split(".").pop()?.toLowerCase())
       ) {
         if (Number(file?.size || 0) < 5 * 1024 * 1024) continue;
-        videos.push({
+        const entry = {
           displayName: `${folder.prefix}${cleanText(file.file_name)}`,
           fileId: file.fid,
           fileToken: file.share_fid_token || "",
           fileName: String(file.file_name || ""),
           size: Number(file.size || 0)
+        };
+        videos.push(entry);
+        folderVideos.push(entry);
+        if (targetFileId && file.fid === targetFileId) matchedTarget = entry;
+      } else if (isSubtitleFileName(file?.file_name) && Number(file?.size || 0) > 0 && Number(file?.size || 0) <= SUBTITLE_MAX_BYTES) {
+        folderSubtitles.push({
+          fileId: file.fid,
+          fileToken: file.share_fid_token || "",
+          fileName: String(file.file_name || ""),
+          size: Number(file.size || 0)
         });
-        if (targetFileId && file.fid === targetFileId) return videos;
       }
     }
+    if (matchedTarget) {
+      for (const subFolder of subtitleSubfolders.slice(0, 3)) {
+        try {
+          const subFiles = await listQuarkFolder(share, stoken, subFolder.id, credentials, fetchValue);
+          for (const file of subFiles) {
+            if (file?.dir === true || Number(file?.dir) === 1) continue;
+            if (isSubtitleFileName(file?.file_name) && Number(file?.size || 0) > 0 && Number(file?.size || 0) <= SUBTITLE_MAX_BYTES) {
+              folderSubtitles.push({
+                fileId: file.fid,
+                fileToken: file.share_fid_token || "",
+                fileName: String(file.file_name || ""),
+                size: Number(file.size || 0)
+              });
+            }
+          }
+        } catch {
+          // Ignore subtitle subfolder read errors; video playback still proceeds.
+        }
+      }
+      const matchedSubtitles = matchQuarkSubtitlesForVideo(matchedTarget, folderSubtitles, folderVideos.length);
+      return { videos, matchedTarget, matchedSubtitles };
+    }
   }
+  return { videos, matchedTarget: null, matchedSubtitles: [] };
+}
+
+async function collectQuarkVideos(share, stoken, credentials, fetchValue, targetFileId) {
+  const { videos } = await collectQuarkShareMedia(share, stoken, credentials, fetchValue, targetFileId);
   return videos;
 }
 
-const sourcePlaybackQueues = new WeakMap();
+async function resolveQuarkSubtitles(shareId, stoken, resource, matchedSubtitles, credentials, fetchValue) {
+  if (!Array.isArray(matchedSubtitles) || matchedSubtitles.length === 0) return [];
+  try {
+    const rootId = await ensureQuarkDirectory("0", "TVBox", credentials, fetchValue);
+    const cacheId = await ensureQuarkDirectory(rootId, "播放缓存", credentials, fetchValue);
+    const subDirName = `.TVBox字幕缓存-${resource.slice(0, 24)}`;
+    const directoryId = await ensureQuarkDirectory(cacheId, subDirName, credentials, fetchValue);
+    const contents = await quarkJSON(`file/sort?${QUARK_QUERY}&pdir_fid=${encodeURIComponent(directoryId)}&_page=1&_size=200`, {
+      credentials, fetchValue
+    });
+    const existing = Array.isArray(contents?.data?.list) ? contents.data.list : [];
+    const savedEntries = [];
+    for (const sub of matchedSubtitles) {
+      const reused = existing.find(
+        item => Number(item?.dir || 0) === 0 && item?.fid && item.file_name === sub.fileName && Number(item.size) === sub.size
+      );
+      let savedFid = reused?.fid;
+      if (!savedFid) {
+        savedFid = await saveQuarkShareFile(
+          { shareId, stoken, fileId: sub.fileId, fileToken: sub.fileToken },
+          credentials, fetchValue, directoryId
+        );
+      }
+      if (savedFid) savedEntries.push({ fid: savedFid, sub });
+    }
+    if (savedEntries.length === 0) return [];
+    const body = await quarkJSON(`file/download?${QUARK_QUERY}`, {
+      body: { fids: savedEntries.map(entry => entry.fid) },
+      credentials,
+      fetchValue
+    });
+    const downloads = Array.isArray(body?.data) ? body.data : [];
+    const subtitles = [];
+    for (const { fid, sub } of savedEntries) {
+      const entry = downloads.find(item => item?.fid === fid)
+        || (savedEntries.length === 1 && downloads.length === 1 ? downloads[0] : undefined);
+      if (!entry?.download_url) continue;
+      let parsedURL;
+      try {
+        parsedURL = new URL(entry.download_url);
+      } catch {
+        continue;
+      }
+      if (parsedURL.protocol !== "https:" || parsedURL.username || parsedURL.password) continue;
+      subtitles.push({
+        name: cleanText(sub.fileName, "外挂字幕"),
+        url: parsedURL.toString(),
+        ...(sub.lang ? { lang: sub.lang } : {}),
+        header: quarkPlaybackHeaders(parsedURL.toString(), credentials.quarkCookie)
+      });
+    }
+    return subtitles;
+  } catch {
+    return [];
+  }
+}
+
+const quarkOperationQueues = new WeakMap();
+
+function serializeQuarkOperation(credentials, fetchValue, key, perform) {
+  let queues = quarkOperationQueues.get(fetchValue);
+  if (!queues) { queues = new Map(); quarkOperationQueues.set(fetchValue, queues); }
+  const owner = createHash("sha256").update(credentials.quarkCookie).digest("hex");
+  const queueKey = `${owner}:${key}`;
+  const operation = (queues.get(queueKey) || Promise.resolve()).then(perform);
+  const tail = operation.then(() => {}, () => {});
+  queues.set(queueKey, tail);
+  tail.then(() => { if (queues.get(queueKey) === tail) queues.delete(queueKey); });
+  return operation;
+}
 
 export async function playQuarkSourceEpisode(file, credentials, fetchValue, originalFile) {
-  const owner = credentials.quarkCookie.match(/(?:^|;\s*)__pus=([^;]+)/)?.[1] || credentials.quarkCookie;
-  const resource = createHash("sha256").update(owner).update("\0").update(file.shareId)
+  const resource = createHash("sha256").update(file.shareId)
     .update("\0").update(file.fileId).digest("hex");
-  let queues = sourcePlaybackQueues.get(credentials);
-  if (!queues) { queues = new Map(); sourcePlaybackQueues.set(credentials, queues); }
-  const operation = (queues.get(resource) || Promise.resolve()).then(async () => {
-    const files = await collectQuarkVideos({ shareId: file.shareId }, file.stoken,
-      credentials, fetchValue, file.fileId);
-    const metadata = files.find(item => item.fileId === file.fileId);
-    if (!metadata) throw new Error("夸克分享中没有找到该剧集，请重新打开资源详情");
-    const verifiedFile = { ...file, ...metadata };
+  return serializeQuarkOperation(credentials, fetchValue, `resource:${resource}`, async () => {
+    const { matchedTarget, matchedSubtitles } = await collectQuarkShareMedia(
+      { shareId: file.shareId }, file.stoken, credentials, fetchValue, file.fileId
+    );
+    if (!matchedTarget) throw new Error("夸克分享中没有找到该剧集，请重新打开资源详情");
+    const verifiedFile = { ...file, ...matchedTarget };
     const savedFileId = await cachedQuarkSourceFile(verifiedFile, resource, credentials, fetchValue);
-    if (!originalFile) return quarkPlaybackForSavedFile(savedFileId, credentials, fetchValue);
+    const subtitles = await resolveQuarkSubtitles(
+      file.shareId, file.stoken, resource, matchedSubtitles, credentials, fetchValue
+    );
+    const withSubtitles = (result) => (subtitles.length > 0 ? { ...result, subtitles } : result);
+    if (!originalFile) return withSubtitles(await quarkPlaybackForSavedFile(savedFileId, credentials, fetchValue));
     try {
       const body = await quarkJSON(`file/download?${QUARK_QUERY}`, {
         body: { fids: [savedFileId] }, credentials, fetchValue
@@ -336,41 +509,21 @@ export async function playQuarkSourceEpisode(file, credentials, fetchValue, orig
       if (url.protocol !== "https:" || url.username || url.password) {
         throw new Error("夸克原画地址无效");
       }
-      return { parse: 0, jx: 0, url: url.toString(),
-        header: quarkPlaybackHeaders(url.toString(), credentials.quarkCookie) };
+      return withSubtitles({ parse: 0, jx: 0, url: url.toString(),
+        header: quarkPlaybackHeaders(url.toString(), credentials.quarkCookie) });
     } catch (error) {
       if (error?.code !== "CLOUD_ORIGINAL_SIZE_LIMIT") throw error;
-      return { ...await quarkPlaybackForSavedFile(savedFileId, credentials, fetchValue),
-        playbackNotice: "quark-original-size-limit" };
+      return withSubtitles({ ...await quarkPlaybackForSavedFile(savedFileId, credentials, fetchValue),
+        playbackNotice: "quark-original-size-limit" });
     }
   });
-  const tail = operation.then(() => {}, () => {});
-  queues.set(resource, tail);
-  tail.then(() => { if (queues.get(resource) === tail) queues.delete(resource); });
-  return operation;
 }
 
 async function cachedQuarkSourceFile(file, resource, credentials, fetchValue) {
   const name = `.TVBox源播放-${resource.slice(0, 24)}`;
-  let directoryId;
-  for (let page = 1; page <= 100; page += 1) {
-    const listing = await quarkJSON(`file/sort?${QUARK_QUERY}&pdir_fid=0&_page=${page}&_size=200&_sort=file_type:asc,updated_at:desc`, {
-      credentials, fetchValue
-    });
-    const entries = listing?.data?.list || [];
-    directoryId = entries.find(item => Number(item?.dir) === 1 && item.file_name === name)?.fid;
-    if (directoryId) break;
-    const total = Number(listing?.metadata?._total ?? listing?.data?.metadata?._total);
-    if (entries.length < 200 || (Number.isFinite(total) && page * 200 >= total)) break;
-    if (page === 100) throw new Error("夸克目录过多，无法安全定位播放缓存");
-  }
-  if (!directoryId) {
-    const created = await quarkJSON(`file?${QUARK_QUERY}`, {
-      body: { pdir_fid: "0", file_name: name, dir_path: "", dir_init_lock: false }, credentials, fetchValue
-    });
-    directoryId = created?.data?.fid;
-  }
-  if (!directoryId) throw new Error("无法创建夸克播放缓存目录");
+  const rootId = await ensureQuarkDirectory("0", "TVBox", credentials, fetchValue);
+  const cacheId = await ensureQuarkDirectory(rootId, "播放缓存", credentials, fetchValue);
+  const directoryId = await ensureQuarkDirectory(cacheId, name, credentials, fetchValue);
   const contents = await quarkJSON(`file/sort?${QUARK_QUERY}&pdir_fid=${encodeURIComponent(directoryId)}&_page=1&_size=200`, {
     credentials, fetchValue
   });
@@ -451,45 +604,28 @@ async function detailQuarkWithFallback(payload, credentials, fetchValue, searchE
   }
 }
 
-function quarkCacheDirectoryName(cookie) {
-  const owner = createHash("sha256").update(cookie).digest("hex").slice(0, 10);
-  return `.TVBox播放缓存-${owner}`;
-}
-
-async function ensureQuarkCacheDirectory(credentials, fetchValue) {
-  const name = quarkCacheDirectoryName(credentials.quarkCookie);
-  const listing = await quarkJSON(`file/sort?${QUARK_QUERY}&pdir_fid=0&_page=1&_size=200&_sort=file_type:asc,updated_at:desc`, {
-    credentials,
-    fetchValue
-  });
-  const existing = listing?.data?.list?.find((file) => Number(file?.dir) === 1 && file?.file_name === name);
-  if (existing?.fid) return existing.fid;
-  const created = await quarkJSON(`file?${QUARK_QUERY}`, {
-    body: { pdir_fid: "0", file_name: name, dir_path: "", dir_init_lock: false },
-    credentials,
-    fetchValue
-  });
-  if (!created?.data?.fid) throw new Error("无法创建夸克播放缓存目录");
-  return created.data.fid;
-}
-
-async function clearQuarkCacheDirectory(directoryId, credentials, fetchValue) {
-  const listing = await quarkJSON(`file/sort?${QUARK_QUERY}&pdir_fid=${encodeURIComponent(directoryId)}&_page=1&_size=200&_sort=file_type:asc,updated_at:desc`, {
-    credentials,
-    fetchValue
-  });
-  const fileIds = (listing?.data?.list || []).map((file) => file?.fid).filter(Boolean);
-  if (fileIds.length === 0) return;
-  await quarkJSON(`file/delete?${QUARK_QUERY}`, {
-    body: { action_type: 2, filelist: fileIds, exclude_fids: [] },
-    credentials,
-    fetchValue
+async function ensureQuarkDirectory(parentId, name, credentials, fetchValue) {
+  return serializeQuarkOperation(credentials, fetchValue, `directory:${parentId}:${name}`, async () => {
+    for (let page = 1; page <= 100; page += 1) {
+      const listing = await quarkJSON(`file/sort?${QUARK_QUERY}&pdir_fid=${encodeURIComponent(parentId)}&_page=${page}&_size=200&_sort=file_type:asc,updated_at:desc`, {
+        credentials, fetchValue
+      });
+      const entries = listing?.data?.list || [];
+      const existing = entries.find(item => Number(item?.dir) === 1 && item.file_name === name && item.fid);
+      if (existing) return existing.fid;
+      const total = Number(listing?.metadata?._total ?? listing?.data?.metadata?._total);
+      if (entries.length < 200 || (Number.isFinite(total) && page * 200 >= total)) break;
+      if (page === 100) throw new Error("夸克目录过多，无法安全定位播放缓存");
+    }
+    const created = await quarkJSON(`file?${QUARK_QUERY}`, {
+      body: { pdir_fid: parentId, file_name: name, dir_path: "", dir_init_lock: false }, credentials, fetchValue
+    });
+    if (!created?.data?.fid) throw new Error("无法创建夸克播放缓存目录");
+    return created.data.fid;
   });
 }
 
-async function saveQuarkShareFile(file, credentials, fetchValue, targetDirectoryId) {
-  const directoryId = targetDirectoryId || await ensureQuarkCacheDirectory(credentials, fetchValue);
-  if (!targetDirectoryId) await clearQuarkCacheDirectory(directoryId, credentials, fetchValue);
+async function saveQuarkShareFile(file, credentials, fetchValue, directoryId) {
   const saved = await quarkJSON(`share/sharepage/save?${QUARK_QUERY}`, {
     body: {
       fid_list: [file.fileId],
@@ -522,8 +658,7 @@ async function playQuark(episodeID, credentials, fetchValue) {
     throw new Error("请先在“设置 → 网盘账号”中扫码登录夸克网盘");
   }
   const file = decodePayload(episodeID);
-  const savedFileId = await saveQuarkShareFile(file, credentials, fetchValue);
-  return quarkPlaybackForSavedFile(savedFileId, credentials, fetchValue);
+  return playQuarkSourceEpisode(file, credentials, fetchValue, false);
 }
 
 async function quarkPlaybackForSavedFile(savedFileId, credentials, fetchValue) {
@@ -757,7 +892,6 @@ export const cloudPanTestSupport = {
   decodePayload,
   encodePayload,
   normalizeShareURL,
-  quarkCacheDirectoryName,
   quarkPlaybackHeaders,
   signed123URL
 };

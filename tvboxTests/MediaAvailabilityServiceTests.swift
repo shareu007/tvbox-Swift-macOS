@@ -99,6 +99,37 @@ final class MediaAvailabilityServiceTests: XCTestCase {
         }
         await fulfillment(of: [stopped], timeout: 2)
     }
+
+    func testCancellingStalledSampleStopsTransferWithoutInvalidatingSharedSession() async throws {
+        let started = expectation(description: "The response started but no sample bytes arrived")
+        let stopped = expectation(description: "The stalled transfer was cancelled")
+        let finished = expectation(description: "The sample reader returned after cancellation")
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MediaStalledURLProtocol.self]
+        let session = URLSession(configuration: config)
+        MediaStalledURLProtocol.onStart = { started.fulfill() }
+        MediaStalledURLProtocol.onStop = { stopped.fulfill() }
+        defer {
+            session.invalidateAndCancel()
+            MediaStalledURLProtocol.onStart = nil
+            MediaStalledURLProtocol.onStop = nil
+        }
+        let task = Task {
+            do {
+                _ = try await MediaAvailabilityService.readSampleShared(
+                    URLRequest(url: URL(string: "https://example.com/stalled")!), session: session)
+                XCTFail("A cancelled probe must not finish successfully")
+            } catch { }
+            finished.fulfill()
+        }
+        await fulfillment(of: [started], timeout: 1)
+        task.cancel()
+        await fulfillment(of: [stopped, finished], timeout: 0.5)
+        let (data, _) = try await MediaAvailabilityService.readSampleShared(
+            URLRequest(url: URL(string: "https://example.com/healthy")!), session: session)
+        XCTAssertEqual(data.count, MediaAvailabilityService.maximumSampleBytes)
+        await task.value
+    }
     private func info(_ urls: [String]) -> VodInfo {
         let flags = urls.indices.map { "线路\($0)" }
         return VodInfo.from(video: Movie.Video(id: "test"), playFrom: flags.joined(separator: "$$$"),
@@ -218,4 +249,35 @@ private final class MediaStreamingURLProtocol: URLProtocol {
         // The server keeps streaming until the sample reader cancels its task.
     }
     override func stopLoading() { Self.onStop?() }
+}
+
+private final class MediaStalledURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var onStart: (() -> Void)?
+    nonisolated(unsafe) static var onStop: (() -> Void)?
+    private let stopLock = NSLock()
+    private var stopCallback: (() -> Void)?
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        if request.url?.path == "/stalled" {
+            stopLock.lock()
+            stopCallback = Self.onStop
+            stopLock.unlock()
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if request.url?.path == "/healthy" {
+            client?.urlProtocol(self, didLoad: Data(repeating: 0, count: MediaAvailabilityService.maximumSampleBytes))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        Self.onStart?()
+    }
+    override func stopLoading() {
+        stopLock.lock()
+        let callback = stopCallback
+        stopCallback = nil
+        stopLock.unlock()
+        callback?()
+    }
 }

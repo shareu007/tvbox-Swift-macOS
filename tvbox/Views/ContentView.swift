@@ -294,6 +294,17 @@ struct ContentView: View {
                             .glassCard(cornerRadius: 15)
                         }
                         
+                        QuarkSyncSettingsSection()
+                        ICloudSyncSettingsSection()
+                        if !settingsVM.savedVodConfigs.isEmpty {
+                            Menu("选择已保存或已同步的点播订阅") {
+                                ForEach(settingsVM.savedVodConfigs) { config in
+                                    Button(config.name) { settingsVM.vodApiUrl = config.url }
+                                }
+                            }
+                            .tint(.orange)
+                        }
+
                         // 确认按钮
                         Button {
                             Task {

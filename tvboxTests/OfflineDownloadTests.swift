@@ -313,6 +313,139 @@ final class OfflineDownloadTests: XCTestCase {
 
     #if os(macOS)
     @MainActor
+    func testSystemLocalPlaybackStaysSynchronizedAfterTransportAndViewChanges() async throws {
+        guard let path = ProcessInfo.processInfo.environment["TVBOX_AVSYNC_MEDIA_PATH"] else {
+            throw XCTSkip("Set TVBOX_AVSYNC_MEDIA_PATH to exercise transport with a local A/V file")
+        }
+        let defaults = UserDefaults.standard
+        let previousRate = defaults.object(forKey: HawkConfig.PLAY_SPEED)
+        let url = URL(fileURLWithPath: path)
+        let controller = SystemPlayerSessionController()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 540),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        func mountPlayer() {
+            window.contentView = NSHostingView(rootView: AVPlayerContentView(
+                urlString: url.absoluteString, sharedController: controller))
+        }
+        mountPlayer()
+        window.orderFront(nil)
+        defer {
+            controller.stop(); window.orderOut(nil); window.contentView = nil
+            defaults.set(previousRate, forKey: HawkConfig.PLAY_SPEED)
+        }
+        let deadline = Date().addingTimeInterval(8)
+        while controller.playerForTesting?.currentItem?.status != .readyToPlay && Date() < deadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let player = try XCTUnwrap(controller.playerForTesting)
+        let item = try XCTUnwrap(player.currentItem)
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        item.add(output)
+        for (index, step) in [(10.0, Float(1)), (125, 1.5), (185, 2), (600, 1)].enumerated() {
+            player.pause()
+            if index == 2 {
+                mountPlayer()
+                try await Task.sleep(nanoseconds: 200_000_000)
+                XCTAssertTrue(controller.playerForTesting === player)
+                XCTAssertTrue(player.currentItem === item)
+            }
+            let sought = await withCheckedContinuation { continuation in
+                player.seek(to: CMTime(seconds: step.0, preferredTimescale: 600),
+                            toleranceBefore: .zero, toleranceAfter: .zero) { continuation.resume(returning: $0) }
+            }
+            XCTAssertTrue(sought)
+            player.defaultRate = step.1
+            player.playImmediately(atRate: step.1)
+            try await Task.sleep(nanoseconds: 750_000_000)
+            var differences: [Double] = []
+            for _ in 0..<15 {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                var displayed = CMTime.invalid
+                let time = output.itemTime(forHostTime: CACurrentMediaTime())
+                if output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: &displayed) != nil,
+                   displayed.isNumeric {
+                    differences.append(abs(displayed.seconds - player.currentTime().seconds))
+                }
+            }
+            XCTAssertGreaterThan(differences.count, 8)
+            XCTAssertLessThan(differences.max() ?? .infinity, 0.15)
+            print("[AVSync] system transport position=\(step.0) rate=\(step.1) maxDifference=\(differences.max() ?? .nan)")
+        }
+    }
+
+    @MainActor
+    func testSustainedSystemLocalAudioVideoSynchronization() async throws {
+        guard let path = ProcessInfo.processInfo.environment["TVBOX_AVSYNC_MEDIA_PATH"] else {
+            throw XCTSkip("Set TVBOX_AVSYNC_MEDIA_PATH to run the three-minute local media diagnostic")
+        }
+        let controller = SystemPlayerSessionController()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 540),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = NSHostingView(rootView: AVPlayerContentView(
+            urlString: URL(fileURLWithPath: path).absoluteString, sharedController: controller))
+        window.orderFront(nil)
+        defer { controller.stop(); window.orderOut(nil); window.contentView = nil }
+        let deadline = Date().addingTimeInterval(8)
+        while controller.playerForTesting?.currentItem?.status != .readyToPlay && Date() < deadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let player = try XCTUnwrap(controller.playerForTesting)
+        let item = try XCTUnwrap(player.currentItem)
+        let audio = try await item.asset.loadTracks(withMediaType: .audio)
+        XCTAssertFalse(audio.isEmpty)
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        item.add(output)
+        var differences: [Double] = []
+        for sample in 0..<190 {
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+            var displayed = CMTime.invalid
+            let time = output.itemTime(forHostTime: CACurrentMediaTime())
+            if output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: &displayed) != nil,
+               displayed.isNumeric {
+                differences.append(abs(displayed.seconds - player.currentTime().seconds))
+            }
+            if sample % 30 == 0 { print("[AVSync] system second=\(sample) difference=\(differences.last ?? .nan)") }
+        }
+        XCTAssertGreaterThan(differences.count, 150, "The diagnostic must sample rendered video throughout playback")
+        let tail = differences.suffix(30).sorted()
+        guard !tail.isEmpty else { return XCTFail("No rendered video samples") }
+        XCTAssertLessThan(tail[tail.count * 9 / 10], 0.15)
+    }
+
+    func testVLCLocalPlaybackDoesNotAccumulateVideoLagWhenRenderingIsSlow() async throws {
+        let ffmpeg = "/opt/homebrew/bin/ffmpeg"
+        guard FileManager.default.isExecutableFile(atPath: ffmpeg) else {
+            throw XCTSkip("ffmpeg is required for the synthetic A/V synchronization fixture")
+        }
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("scripts/tests/vlc_avsync_probe.py")
+        let library = try XCTUnwrap(Bundle.main.privateFrameworksURL).appendingPathComponent("VLCKit.framework/VLCKit")
+        let configuration = try JSONSerialization.data(withJSONObject: [
+            "instance": VLCPlaybackTiming.instanceOptions,
+            "media": VLCPlaybackTiming.mediaOptions(isLive: false, bufferMode: .balanced)
+        ])
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = [script.path, "--library", library.path, "--fixture", root.appendingPathComponent("counter.mp4").path,
+                             "--ffmpeg", ffmpeg, "--configuration", String(decoding: configuration, as: UTF8.self)]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        defer { if process.isRunning { process.terminate() } }
+        let deadline = Date().addingTimeInterval(30)
+        while process.isRunning && Date() < deadline { try await Task.sleep(nanoseconds: 100_000_000) }
+        guard !process.isRunning else { return XCTFail("VLC synchronization probe timed out") }
+        let diagnostic = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        print("[AVSync] VLC \(diagnostic)")
+        XCTAssertEqual(process.terminationStatus, 0, diagnostic)
+    }
+
+    @MainActor
     func testRealDownloadedHLSPlaysLocally() async throws {
         try await verifyRealHLS(encrypted: false)
     }
@@ -385,6 +518,35 @@ final class OfflineDownloadTests: XCTestCase {
         let symlink = root.appendingPathComponent(item.id.uuidString)
         try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: root)
         XCTAssertThrowsError(try store.directory(for: item.id))
+    }
+
+    func testSharedSessionConfigurationRemainsStatelessAcrossTransfers() async throws {
+        let sharedClient = client
+        XCTAssertNil(sharedClient.configuration.httpCookieStorage)
+        XCTAssertFalse(sharedClient.configuration.httpShouldSetCookies)
+        XCTAssertNil(sharedClient.configuration.urlCredentialStorage)
+        XCTAssertNil(sharedClient.configuration.urlCache)
+        XCTAssertEqual(sharedClient.configuration.httpMaximumConnectionsPerHost, OfflineHTTPClient.maximumConnectionsPerHost)
+
+        OfflineFixtureProtocol.handler = { _ in
+            .init(headers: ["Set-Cookie": "secret=1"], body: Self.video)
+        }
+        _ = try await sharedClient.download(
+            base.appendingPathComponent("first.mp4"),
+            headers: ["Cookie": "explicit=a"],
+            to: root.appendingPathComponent("first.mp4"),
+            resume: false
+        )
+        _ = try await sharedClient.download(
+            base.appendingPathComponent("second.mp4"),
+            headers: [:],
+            to: root.appendingPathComponent("second.mp4"),
+            resume: false
+        )
+        XCTAssertEqual(OfflineFixtureProtocol.requests.count, 2)
+        XCTAssertEqual(OfflineFixtureProtocol.requests[0].value(forHTTPHeaderField: "Cookie"), "explicit=a")
+        XCTAssertNil(OfflineFixtureProtocol.requests[1].value(forHTTPHeaderField: "Cookie"),
+                     "Sharing one URLSession must not persist Set-Cookie or leak request headers to the next transfer")
     }
 
     private func createPartial(at file: URL) async throws {

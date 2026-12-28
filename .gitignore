@@ -10,7 +10,10 @@ DerivedData/
 TVBox-*.dmg
 *.py
 !scripts/audit_macos_bundle.py
+!scripts/audit_ios_bundle.py
 !scripts/tests/test_audit_macos_bundle.py
+!scripts/tests/test_audit_ios_bundle.py
+!scripts/tests/vlc_avsync_probe.py
 __pycache__/
 *.py[cod]
 /IOS-key
@@ -36,3 +39,10 @@ image_cache
 *~
 *.swp
 *.swo
+.agent/
+.claude/
+.claude-flow/
+.worktrees/
+agentdb.rvf
+agentdb.rvf.lock
+ruvector.db

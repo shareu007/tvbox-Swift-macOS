@@ -20,14 +20,14 @@ PRIVATE_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".p12", ".pfx", ".p8", ".pem",
 PRIVATE_NAMES = {".git", ".env", ".DS_Store", "IOS-key", "HomeSnapshots.json", "CloudDriveCredentials.json", "secrets.sh"}
 
 
-def audit_bundle(bundle, local_roots):
+def audit_bundle(bundle, local_roots, presets_relative="Contents/Resources/TVBoxPresets.json"):
     issues = []
-    presets = bundle / "Contents/Resources/TVBoxPresets.json"
+    presets = bundle / presets_relative
     try:
         if json.loads(presets.read_text()) != []:
-            issues.append(("Contents/Resources/TVBoxPresets.json", "nonempty interface presets"))
+            issues.append((presets_relative, "nonempty interface presets"))
     except (OSError, ValueError):
-        issues.append(("Contents/Resources/TVBoxPresets.json", "missing or invalid interface presets"))
+        issues.append((presets_relative, "missing or invalid interface presets"))
     needles = []
     for root in local_roots:
         value = str(root).rstrip("/") + "/"

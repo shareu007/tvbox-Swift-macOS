@@ -151,6 +151,7 @@ private struct MPVPlayerContent: View {
     @State private var interaction = UUID()
     @State private var dragging = false
     @State private var seekPosition: Double = 0
+    @State private var showSubtitleImporter = false
     @AppStorage(HawkConfig.PLAY_TIME_STEP) private var seekStep = 10
 
     var body: some View {
@@ -215,6 +216,15 @@ private struct MPVPlayerContent: View {
             guard !Task.isCancelled, !dragging else { return }
             showControls = false
         }
+        .fileImporter(
+            isPresented: $showSubtitleImporter,
+            allowedContentTypes: ExternalSubtitleParser.supportedContentTypes
+        ) { result in
+            if case .success(let url) = result {
+                controller.addLocalSubtitle(url: url)
+                wakeControls()
+            }
+        }
     }
     private var playbackOptions: some View {
         HStack(spacing: 16) {
@@ -223,7 +233,14 @@ private struct MPVPlayerContent: View {
                     Button("\(rate.formatted())×") { controller.setRate(rate) }
                 }
             } label: { Text("\(controller.playbackRate.formatted())×") }
-            SubtitleMenu(state: controller.subtitles, onSelect: controller.selectSubtitle)
+            SubtitleMenu(
+                state: controller.subtitles,
+                onSelect: controller.selectSubtitle,
+                onAddExternalSubtitle: {
+                    wakeControls()
+                    showSubtitleImporter = true
+                }
+            )
             Menu {
                 Text("正数延后，负数提前；仅影响独立字幕轨")
                 Button("提前 0.5 秒") { controller.setSubtitleDelay(controller.subtitleDelay - 0.5) }

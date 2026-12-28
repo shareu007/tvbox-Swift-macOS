@@ -106,9 +106,9 @@ export function loadConfig(overrides = {}) {
     workerIdleMs: integer("SPIDER_WORKER_IDLE_MS", 10 * 60_000),
     workerMaxSessions: integer("SPIDER_WORKER_MAX_SESSIONS", 16),
     workerMaxLineBytes: integer("SPIDER_WORKER_MAX_LINE_BYTES", 8 * 1024 * 1024),
-    artifactCacheTTLms: integer("SPIDER_ARTIFACT_CACHE_TTL_MS", 30_000, 1_000),
+    artifactCacheTTLms: integer("SPIDER_ARTIFACT_CACHE_TTL_MS", 300_000, 1_000),
     artifactCacheEntries: integer("SPIDER_ARTIFACT_CACHE_ENTRIES", 32),
-    catVodIdleMs: integer("CATVOD_IDLE_MS", 15_000),
+    catVodIdleMs: integer("CATVOD_IDLE_MS", 300_000),
     catVodMaxSessions: integer("CATVOD_MAX_SESSIONS", 2)
   };
 }

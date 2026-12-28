@@ -280,7 +280,7 @@ final class EmbeddedSpiderGateway {
         environment["CATVOD_BUNDLE_ALLOW_HTTP"] = allowedBundleURLs.contains {
             $0.lowercased().hasPrefix("http://")
         } ? "true" : "false"
-        environment["CATVOD_IDLE_MS"] = "15000"
+        environment["CATVOD_IDLE_MS"] = "300000"
         environment["CATVOD_MAX_SESSIONS"] = "1"
         process.environment = environment
 

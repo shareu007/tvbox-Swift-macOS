@@ -172,8 +172,8 @@ class SourceService {
                 
                 // 解析首页推荐视频
                 if let list = json["list"] as? [[String: Any]] {
+                    let decoder = JSONDecoder()
                     for item in list {
-                        let decoder = JSONDecoder()
                         if let itemData = try? JSONSerialization.data(withJSONObject: item),
                            var video = try? decoder.decode(Movie.Video.self, from: itemData) {
                             video.sourceKey = sourceBean.key
@@ -535,13 +535,9 @@ class SourceService {
         let sources = Self.prioritizedSearchSources(searchableSources, homeSource: homeSource)
 
         return await withTaskGroup(of: [Movie.Video].self) { group in
-            for (index, source) in sources.enumerated() {
+            for source in sources {
                 group.addTask { [self] in
-                    // 仅对 Spider 源抢跑：同一 CatVod bundle 经网关串行，避免请求乱序排队。
-                    // 普通 HTTP 源相互独立，无需人为延迟，直接并发以加快搜索。
-                    if index > 0, source.type == 3 {
-                        try? await Task.sleep(nanoseconds: 120_000_000)
-                    }
+                    // CatVod 网关已按站点串行排队并复用单实例会话，无需人为固定延迟。
                     return await self.searchWithTimeout(source: source, keyword: keyword)
                 }
             }

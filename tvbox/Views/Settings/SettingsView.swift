@@ -111,7 +111,6 @@ struct SettingsView: View {
                             .buttonStyle(.plain)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
-#if os(macOS)
                         Divider().background(Color.primary.opacity(0.1))
                         NavigationLink {
                             CloudDriveSettingsView()
@@ -127,9 +126,11 @@ struct SettingsView: View {
                         }
                         .buttonStyle(.plain)
                         .frame(maxWidth: .infinity, alignment: .leading)
-#endif
                     }
                     
+                    QuarkSyncSettingsSection()
+                    ICloudSyncSettingsSection()
+
                     SectionCard(title: "外观") {
                         AppearanceSettingsView()
                     }
@@ -161,6 +162,31 @@ struct SettingsView: View {
                         SettingsRow(icon: "forward", title: "快进步长", value: "\(viewModel.playTimeStep)秒") {
                             showingPicker = .playTimeStep
                         }
+                        Divider().background(Color.primary.opacity(0.1))
+                        HStack(spacing: 14) {
+                            Image(systemName: "pip.enter")
+                                .font(.system(size: 16))
+                                .foregroundColor(.orange)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("画中画")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundColor(.primary)
+                                Text("系统播放器支持画中画浮窗与切后台自动小窗")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer(minLength: 12)
+                            Toggle("画中画", isOn: Binding(
+                                get: { viewModel.isPictureInPictureEnabled },
+                                set: { viewModel.setPictureInPictureEnabled($0) }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .tint(.orange)
+                        }
+                        .padding(.vertical, 12)
+                        .padding(.horizontal, 16)
                     }
                     
                     // 功能

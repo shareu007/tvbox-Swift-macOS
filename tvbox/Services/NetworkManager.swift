@@ -4,6 +4,16 @@ import Foundation
 class NetworkManager {
     /// 全局共享实例。
     static let shared = NetworkManager()
+
+    /// 本机 Spider Gateway 专用高并发连接池：避免多源搜索/首页加载在 127.0.0.1 排队或等待网络状态回调。
+    static let spiderGateway: NetworkManager = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 25
+        config.timeoutIntervalForResource = 45
+        config.httpMaximumConnectionsPerHost = 16
+        config.waitsForConnectivity = false
+        return NetworkManager(rawConfiguration: config)
+    }()
     
     /// 默认最大重试次数（不含首次请求）。
     static let defaultMaxRetries = 2
@@ -49,9 +59,18 @@ class NetworkManager {
         let config = configuration.copy() as! URLSessionConfiguration
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 30
-        config.httpMaximumConnectionsPerHost = 5
+        config.httpMaximumConnectionsPerHost = 12
         config.waitsForConnectivity = true
         self.session = URLSession(configuration: config)
+    }
+
+    private init(rawConfiguration: URLSessionConfiguration) {
+        self.session = URLSession(configuration: rawConfiguration)
+    }
+
+    /// 清理后台挂起期间可能已失效的空闲 keep-alive TCP 连接。
+    func flushConnections() {
+        session.flush {}
     }
     
     /// GET 请求获取字符串，支持自动重试。

@@ -1,4 +1,3 @@
-#if os(macOS)
 import XCTest
 @testable import TVBox
 
@@ -28,6 +27,21 @@ final class CloudDriveLoginCredentialExtractorTests: XCTestCase {
         ]))
 
         XCTAssertNil(CloudDriveLoginCredentialExtractor.quarkCookie(from: [cookie]))
+    }
+
+    func testSyncLoginWaitsForStableAccountCookieAndRejectsConflictingIdentities() throws {
+        let session = try XCTUnwrap(HTTPCookie(properties: [
+            .domain: ".quark.cn", .path: "/", .name: "__puus", .value: "fixture-session"
+        ]))
+        let account = try XCTUnwrap(HTTPCookie(properties: [
+            .domain: ".quark.cn", .path: "/", .name: "__uid", .value: "fixture-user"
+        ]))
+        let other = try XCTUnwrap(HTTPCookie(properties: [
+            .domain: "pan.quark.cn", .path: "/", .name: "__uid", .value: "fixture-other-user"
+        ]))
+        XCTAssertNil(CloudDriveLoginCredentialExtractor.quarkCookie(from: [session], requiringAccountID: true))
+        XCTAssertNotNil(CloudDriveLoginCredentialExtractor.quarkCookie(from: [session, account], requiringAccountID: true))
+        XCTAssertNil(CloudDriveLoginCredentialExtractor.quarkCookie(from: [session, account, other], requiringAccountID: true))
     }
 
     func testQuarkCookieWaitsForAuthenticatedSessionInsteadOfPreloginIdentifiers() throws {
@@ -69,4 +83,3 @@ final class CloudDriveLoginCredentialExtractorTests: XCTestCase {
         XCTAssertNil(CloudDriveLoginCredentialExtractor.aliRefreshToken(from: values))
     }
 }
-#endif

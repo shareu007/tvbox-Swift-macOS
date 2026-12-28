@@ -1,0 +1,10 @@
+// Copy to Config/Local/Signing.xcconfig; register both App IDs and this shared
+// CloudKit container with the same Apple Developer team before signing.
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+TVBOX_IOS_BUNDLE_ID = com.example.tvbox
+TVBOX_MACOS_BUNDLE_ID = com.example.tvbox.macos
+TVBOX_MACOS_CODE_SIGN_IDENTITY = Apple Development
+TVBOX_ICLOUD_ENABLED = YES
+TVBOX_ICLOUD_CONTAINER = iCloud.com.example.tvbox
+TVBOX_IOS_ENTITLEMENTS = tvbox/tvbox-iCloud-iOS.entitlements
+TVBOX_MACOS_ENTITLEMENTS = tvbox/tvbox-iCloud-macOS.entitlements

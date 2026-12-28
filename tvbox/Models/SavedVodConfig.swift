@@ -1,6 +1,6 @@
 import Foundation
 
-/// 用户在 App 内成功加载过的点播配置。地址只写入本机私有设置文件。
+/// 用户保存的点播配置；本机私有存储，开启 iCloud 后同步到同账号设备。
 struct SavedVodConfig: Identifiable, Codable, Hashable {
     enum Compatibility: String, Codable, Equatable {
         case compatible

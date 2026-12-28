@@ -216,7 +216,7 @@ struct MediaAvailabilityService {
         return URLSession(configuration: configuration)
     }()
 
-    /// 使用共享会话抽检请求；取消时依赖结构化并发中断字节流，不销毁共享会话。
+    /// 取消当前传输即可释放无响应的字节流，保留共享连接池供后续抽检使用。
     static func readSampleShared(_ originalRequest: URLRequest, session: URLSession = probeSession) async throws -> (Data, HTTPURLResponse) {
         var request = originalRequest
         request.setValue("bytes=0-\(maximumSampleBytes - 1)", forHTTPHeaderField: "Range")
@@ -224,16 +224,21 @@ struct MediaAvailabilityService {
         // Reaching the sample limit does not finish a range-ignoring transfer.
         // Cancel only this task, leaving the shared connection pool usable.
         defer { bytes.task.cancel() }
-        guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        var data = Data()
-        if (200...299).contains(response.statusCode) {
-            for try await byte in bytes {
-                try Task.checkCancellation()
-                data.append(byte)
-                if data.count == maximumSampleBytes { break }
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            var data = Data()
+            if (200...299).contains(response.statusCode) {
+                for try await byte in bytes {
+                    try Task.checkCancellation()
+                    data.append(byte)
+                    if data.count == maximumSampleBytes { break }
+                }
             }
+            return (data, response)
+        } onCancel: {
+            bytes.task.cancel()
         }
-        return (data, response)
     }
 }
 

@@ -101,12 +101,20 @@ struct LiveView: View {
                                     toggleWindowFullScreen()
                                 }
                             )
+                            #if os(iOS)
+                            .ignoresSafeArea(edges: .top)
+                            #else
                             .ignoresSafeArea()
+                            #endif
                             .id("vlc-live-\(urlString)-\(viewModel.currentChannel?.id ?? "")")
                         }
                     } else if let player = avPlayer {
                         PlatformVideoPlayer(player: player)
+                            #if os(iOS)
+                            .ignoresSafeArea(edges: .top)
+                            #else
                             .ignoresSafeArea()
+                            #endif
                     }
                     
                     // 覆盖 UI
@@ -121,7 +129,7 @@ struct LiveView: View {
             .navigationBarTitleDisplayMode(.inline)
             .navigationBarHidden(true)
             .toolbar(.hidden, for: .navigationBar)
-            .toolbar(.hidden, for: .tabBar)
+            .toolbar(.visible, for: .tabBar)
             #endif
             .onAppear {
                 // 首次进入时加载频道并展示频道信息卡。
@@ -179,16 +187,46 @@ struct LiveView: View {
     // MARK: - 空状态
     
     private var emptyState: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "tv.slash")
-                .font(.system(size: 48))
-                .foregroundColor(.gray)
-            Text("暂无直播源")
-                .font(.headline)
-                .foregroundColor(.gray)
-            Text("请在设置中配置包含直播源的接口")
-                .font(.subheadline)
-                .foregroundColor(.secondary)
+        ZStack {
+            VStack(spacing: 16) {
+                Image(systemName: "tv.slash")
+                    .font(.system(size: 48))
+                    .foregroundColor(.gray)
+                Text("暂无直播源")
+                    .font(.headline)
+                    .foregroundColor(.gray)
+                Text("请在设置中配置包含直播源的接口")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                #if os(iOS)
+                if let onExit {
+                    Button {
+                        HapticManager.shared.lightImpact()
+                        onExit()
+                    } label: {
+                        Label("返回首页", systemImage: "chevron.left")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .background(Color.orange, in: Capsule())
+                            .foregroundColor(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 8)
+                }
+                #endif
+            }
+            #if os(iOS)
+            VStack {
+                HStack {
+                    liveBackButton
+                    Spacer()
+                }
+                .padding(.top, 18)
+                .padding(.horizontal, 16)
+                Spacer()
+            }
+            #endif
         }
     }
     
@@ -328,18 +366,24 @@ struct LiveView: View {
             HapticManager.shared.lightImpact()
             onExit?()
         } label: {
-            Image(systemName: "chevron.left")
-                .font(.system(size: 16, weight: .bold))
-                .foregroundColor(.white.opacity(0.9))
-                .frame(width: 38, height: 38)
-                .background(Color.black.opacity(0.35))
-                .clipShape(Circle())
-                .overlay(
-                    Circle()
-                        .stroke(Color.white.opacity(0.15), lineWidth: 0.5)
-                )
+            HStack(spacing: 4) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 14, weight: .bold))
+                Text("返回")
+                    .font(.system(size: 13, weight: .semibold))
+            }
+            .foregroundColor(.white.opacity(0.95))
+            .padding(.horizontal, 12)
+            .frame(height: 36)
+            .background(Color.black.opacity(0.45))
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
+            )
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("返回首页")
     }
     #endif
     

@@ -31,7 +31,9 @@ cp Config/Templates/ExportOptions.example.plist Config/Local/ExportOptions.plist
 
 可以先运行 `./package_ios.sh --check`，只检查 iOS 平台、Team、Bundle ID、证书和导出配置，不会清理或生成安装包。
 
-Debug 构建会优先将 `Config/Local/TVBoxPresets.json` 作为候选配置打入 App；本机文件不存在时使用公开模板，因此公开仓库可以直接构建。用户手动输入或从候选中成功加载的接口，会加入 App 内的“我的点播配置”，并保存在用户私有的 Application Support 配置文件中；运行时不会写回 `Config/Local/` 或仓库。
+Debug 构建会优先将 `Config/Local/TVBoxPresets.json` 作为候选配置打入 App；本机文件不存在时使用公开模板，因此公开仓库可以直接构建。用户手动输入或从候选中成功加载的接口，会加入 App 内的“我的点播配置”，默认保存在用户私有的 Application Support 配置文件中；开启 iCloud 后也会同步到同账号设备。运行时不会写回 `Config/Local/` 或仓库。
+
+启用 iCloud 的签名构建使用 `Templates/Signing.iCloud.example.xcconfig`，详见 [iCloud 同步配置](../docs/icloud-sync.md)。默认 ad-hoc 构建保留本机功能，不申请 iCloud 权限。
 
 Release 构建默认只打入公开模板，避免上传 App/DMG 时泄露本机接口。确实要构建个人使用的 Release 时，可以显式开启：
 

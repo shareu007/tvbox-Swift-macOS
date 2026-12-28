@@ -62,10 +62,15 @@ export function createGateway(config, dependencies = {}) {
   const catVod = dependencies.catVod || new CatVodManager({ ...config, cloudConfig: {} });
   const trustedFetch = dependencies.fetchValue || fetch;
   const cloudCredentials = {
-    quarkCookie: String(config.cloudConfig?.quarkCookie || "")
+    get quarkCookie() { return String(config.cloudConfig?.quarkCookie || ""); },
+    set quarkCookie(value) {
+      config.cloudConfig ||= {};
+      config.cloudConfig.quarkCookie = String(value || "");
+    }
   };
   const server = http.createServer(async (request, response) => {
     try {
+      await dependencies.beforeRequest?.();
       const url = new URL(request.url || "/", "http://gateway.local");
       if (request.method === "GET" && url.pathname === "/health") {
         sendJSON(response, 200, {
@@ -143,7 +148,7 @@ export function createGateway(config, dependencies = {}) {
     30_000
   );
   server.headersTimeout = 10_000;
-  server.keepAliveTimeout = 5_000;
+  server.keepAliveTimeout = 30_000;
 
   return {
     server,

@@ -2,6 +2,8 @@ import SwiftUI
 import SwiftData
 #if os(macOS)
 import AppKit
+#else
+import UIKit
 #endif
 
 /// 详情页 - 对应 Android 版 DetailActivity
@@ -27,92 +29,42 @@ struct DetailView: View {
     @State private var showDownloadSelection = false
     
     var body: some View {
-        ScrollView {
-            VStack(spacing: 0) {
-                if viewModel.isLoading {
-                    ProgressView("正在读取剧集…").padding()
-                }
-                // 播放器区域
-                if !showFullScreen, !isFullScreenDismissing, viewModel.isPlaying, let url = viewModel.playUrl {
-                    PlayerView(
-                        urlString: url,
-                        headers: viewModel.playbackHeaders,
-                        sourceSubtitles: viewModel.sourceSubtitles,
-                        startPosition: viewModel.currentPlaybackSeconds(),
-                        onProgressChanged: handlePlaybackProgress,
-                        onPlaybackEnded: playNextEpisodeIfNeeded,
-                        onToggleFullScreen: {
-                            openFullScreenPlayer()
-                        },
-                        canPlayNext: canPlayNextEpisode,
-                        onPlayNext: playNextEpisodeIfNeeded,
-                        systemController: sharedSystemController,
-                        vlcController: sharedVLCController,
-                        mpvController: sharedMPVController
-                    )
-                        .id("\(viewModel.selectedFlag)-\(viewModel.selectedEpisodeIndex)-\(url)")
-                        .aspectRatio(16/9, contentMode: .fit)
-                        .background(Color.black)
-                        .onTapGesture(count: 2) {
-                            openFullScreenPlayer()
+        Group {
+            #if os(iOS)
+            GeometryReader { geometry in
+                let isLandscape = geometry.size.width > geometry.size.height
+                if isLandscape, !showFullScreen, !isFullScreenDismissing, viewModel.isPlaying, let url = viewModel.playUrl {
+                    // iOS 横屏播放布局：左侧视频固定适配可视高度（确保底部控制栏和全屏键始终可见可点），右侧浏览信息与选集。
+                    HStack(spacing: 0) {
+                        ZStack {
+                            Color.black
+                            inlinePlayerView(url: url)
+                                .aspectRatio(16/9, contentMode: .fit)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
-                }
+                        .frame(width: Self.landscapePlayerWidth(for: geometry.size), height: geometry.size.height)
+                        .clipped()
 
-                if let error = viewModel.errorMessage, !error.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                        Text(error)
-                            .font(.callout)
+                        ScrollView {
+                            VStack(spacing: 0) {
+                                if viewModel.isLoading {
+                                    ProgressView("正在读取剧集…").padding()
+                                }
+                                detailContentSections
+                            }
+                            .padding(.bottom, 28)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    .foregroundColor(.red.opacity(0.9))
-                    .padding(.horizontal, 20)
-                    .padding(.top, 12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                
-                // 视频信息
-                videoInfoSection
-                    .padding(.horizontal, 20)
-                    .padding(.top, 16)
-                
-                if let notice = viewModel.playbackNotice, viewModel.isPlaying {
-                    Label(notice.message, systemImage: "info.circle")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 20)
-                        .padding(.top, 8)
-                }
-
-                // 线路选择
-                if viewModel.flags.count > 1 {
-                    flagSelector
-                        .padding(.horizontal, 20)
-                        .padding(.top, 16)
-                }
-                
-                // 清晰度选择
-                if viewModel.hasQualityChoices {
-                    qualitySelector
-                        .padding(.horizontal, 20)
-                        .padding(.top, 16)
-                }
-                
-                // 剧集列表
-                if !viewModel.currentEpisodes.isEmpty {
-                    episodeSection
-                        .padding(.top, 16)
-                }
-                
-                // 简介
-                if let info = viewModel.vodInfo, !info.des.isEmpty {
-                    descriptionSection(info.des)
-                        .padding(.horizontal, 20)
-                        .padding(.top, 16)
+                } else {
+                    verticalDetailBody(maxInlinePlayerHeight: geometry.size.height * 0.65)
                 }
             }
-            .padding(.bottom, 40)
+            #else
+            verticalDetailBody(maxInlinePlayerHeight: nil)
+            #endif
         }
-        .background(AppTheme.primaryGradient)
+        .background(AppTheme.background)
         .navigationTitle(video.name)
         .sheet(isPresented: $showDownloadSelection) {
             if let info = viewModel.vodInfo {
@@ -137,7 +89,7 @@ struct DetailView: View {
             viewModel.commitPlaybackProgressSnapshot()
             persistHistoryIfNeeded(force: true)
             showFullScreen = false
-            sharedSystemController.stop()
+            sharedSystemController.stopIfNotInPictureInPicture()
             sharedVLCController.stop()
             sharedMPVController.stop()
             #if os(macOS)
@@ -207,320 +159,245 @@ struct DetailView: View {
         #endif
     }
     
-    // MARK: - 视频信息
-    
-    #if os(iOS)
+    // MARK: - 播放器与详情主体布局
+
+    private func inlinePlayerView(url: String) -> some View {
+        PlayerView(
+            urlString: url,
+            headers: viewModel.playbackHeaders,
+            sourceSubtitles: viewModel.sourceSubtitles,
+            startPosition: viewModel.currentPlaybackSeconds(),
+            onProgressChanged: handlePlaybackProgress,
+            onPlaybackEnded: playNextEpisodeIfNeeded,
+            onToggleFullScreen: {
+                openFullScreenPlayer()
+            },
+            canPlayNext: canPlayNextEpisode,
+            onPlayNext: playNextEpisodeIfNeeded,
+            systemController: sharedSystemController,
+            vlcController: sharedVLCController,
+            mpvController: sharedMPVController
+        )
+        .id("\(viewModel.selectedFlag)-\(viewModel.selectedEpisodeIndex)-\(url)")
+        .background(Color.black)
+    }
+
+    private func verticalDetailBody(maxInlinePlayerHeight: CGFloat?) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: 0).id("detail-top")
+                    if viewModel.isLoading {
+                        ProgressView("正在读取剧集…").padding()
+                    }
+                    // 播放器区域
+                    if !showFullScreen, !isFullScreenDismissing, viewModel.isPlaying, let url = viewModel.playUrl {
+                        inlinePlayerView(url: url)
+                            .aspectRatio(16/9, contentMode: .fit)
+                            .frame(maxWidth: .infinity, maxHeight: maxInlinePlayerHeight)
+                            #if !os(iOS)
+                            .onTapGesture(count: 2) {
+                                openFullScreenPlayer()
+                            }
+                            #endif
+                    }
+
+                    detailContentSections
+                }
+                .padding(.bottom, 40)
+            }
+            .onChange(of: viewModel.playUrl) { _, url in
+                if url != nil { proxy.scrollTo("detail-top", anchor: .top) }
+            }
+        }
+    }
+
     @ViewBuilder
+    private var detailContentSections: some View {
+        if let error = viewModel.errorMessage, !error.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                Text(error)
+                    .font(.callout)
+            }
+            .foregroundColor(.red.opacity(0.9))
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+
+        // 视频信息
+        videoInfoSection
+
+        if let notice = viewModel.playbackNotice, viewModel.isPlaying {
+            Label(notice.message, systemImage: "info.circle")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+        }
+
+        // 剧集列表
+        if !viewModel.currentEpisodes.isEmpty {
+            episodeSection
+        }
+    }
+
+    /// iOS 横屏分栏下左侧播放器宽度：既保证 16:9 画面完整落在可视高度内，也为右侧选集保留足够空间。
+    static func landscapePlayerWidth(for size: CGSize) -> CGFloat {
+        guard size.width > 0, size.height > 0 else { return 0 }
+        let idealHeightFitWidth = size.height * (16.0 / 9.0)
+        return min(size.width * 0.62, max(size.width * 0.52, idealHeightFitWidth))
+    }
+
+    // MARK: - 影片信息与操作
+
+    private var displayInfo: VodInfo {
+        var info = viewModel.vodInfo ?? VodInfo.from(video: video, playFrom: "", playUrl: "")
+        if info.name.isEmpty { info.name = video.name }
+        if info.pic.isEmpty { info.pic = video.pic }
+        return info
+    }
+
     private var videoInfoSection: some View {
-        VStack(spacing: 16) {
-            // Poster centered, height capped to 30% of screen
-            let posterHeight = UIScreen.main.bounds.height * 0.30
-            CachedAsyncImage(url: URL.posterURL(from: video.pic)) { image in
-                image.resizable().aspectRatio(2/3, contentMode: .fit)
-            } placeholder: {
-                Color.primary.opacity(0.05)
-                    .aspectRatio(2/3, contentMode: .fit)
-            }
-            .frame(maxHeight: posterHeight)
-            .clipShape(RoundedRectangle(cornerRadius: AppTheme.cardRadius))
-
-            // Info below poster
-            videoDetails
-
-            // Action buttons with 48pt height
-            HStack(spacing: 12) {
-                playButton
-                collectButton
-                downloadButton
-            }
-            .frame(minHeight: 48)
-        }
-        .padding(15)
-        .glassCard(cornerRadius: AppTheme.glassRadius)
-    }
-    #else
-    @ViewBuilder
-    private var videoInfoSection: some View {
-        HStack(alignment: .top, spacing: 20) {
-            videoPoster
-            
-            videoDetails
-            
-            Spacer()
-        }
-        .padding(15)
-        .glassCard(cornerRadius: AppTheme.glassRadius)
-    }
-    #endif
-
-    @ViewBuilder
-    private var videoPoster: some View {
-        CachedAsyncImage(url: URL.posterURL(from: video.pic)) { image in
-            image.resizable().aspectRatio(2/3, contentMode: .fill)
-        } placeholder: {
-            ZStack {
-                Color.primary.opacity(0.05)
-                Image(systemName: "film.fill").foregroundColor(.secondary)
-            }
-            .aspectRatio(2/3, contentMode: .fill)
-        }
-        .frame(width: 130)
-        .clipShape(RoundedRectangle(cornerRadius: AppTheme.cardRadius))
-        .shadow(color: .black.opacity(0.5), radius: 10, x: 0, y: 5)
-    }
-
-    @ViewBuilder
-    private var videoDetails: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(viewModel.vodInfo?.name ?? video.name)
-                .font(.system(size: 24, weight: .bold))
-                .foregroundColor(.primary)
-            
-            if let info = viewModel.vodInfo {
-                VStack(alignment: .leading, spacing: 6) {
-                    infoRow("年份", info.year)
-                    infoRow("地区", info.area)
-                    infoRow("类型", info.typeName)
-                    infoRow("导演", info.director)
-                    infoRow("演员", info.actor)
+        DetailCinemaHeader(info: displayInfo, compact: viewModel.isPlaying) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) { playButton; collectButton; downloadButton }
+                VStack(alignment: .leading, spacing: 10) {
+                    playButton
+                    HStack(spacing: 10) { collectButton; downloadButton }
                 }
             }
-            
-            #if os(macOS)
-            Spacer(minLength: 10)
-            
-            HStack(spacing: 10) {
-                playButton
-                collectButton
-                downloadButton
-            }
-            #endif
         }
     }
 
     @ViewBuilder
     private var playButton: some View {
-        if !viewModel.isPlaying && viewModel.vodInfo != nil {
+        if !viewModel.isPlaying {
             Button {
                 viewModel.selectEpisode(index: 0)
                 saveHistoryForCurrentEpisode()
             } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "play.fill")
-                    Text("立即播放")
-                }
-                .font(.system(size: 16, weight: .bold))
-                .foregroundColor(.white)
-                .padding(.horizontal, 28)
-                .padding(.vertical, 14)
-                .background(AppTheme.accentGradient)
-                .clipShape(Capsule())
-                .shadow(color: .red.opacity(0.4), radius: 10, x: 0, y: 5)
+                Label("立即播放", systemImage: "play.fill")
             }
-            .buttonStyle(.plain)
+            .buttonStyle(DetailCinemaActionStyle(prominent: true, onArtwork: true))
+            .disabled(viewModel.currentEpisodes.isEmpty)
         }
     }
-    
+
     private var downloadButton: some View {
         Button { showDownloadSelection = true } label: {
             Label("下载", systemImage: "arrow.down.circle")
-                .font(.system(size: 15, weight: .semibold))
-                .padding(.horizontal, 16).padding(.vertical, 12)
-                .background(Color.primary.opacity(0.08)).clipShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DetailCinemaActionStyle(onArtwork: !viewModel.isPlaying))
         .disabled(viewModel.currentEpisodes.isEmpty)
     }
 
     private var collectButton: some View {
-        Button {
-            toggleCollect()
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: isCollected ? "heart.fill" : "heart")
-                Text(isCollected ? "已收藏" : "收藏")
-            }
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundColor(isCollected ? .white : .primary)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(
-                Group {
-                    if isCollected {
-                        AppTheme.accentGradient
-                    } else {
-                        Color.primary.opacity(0.08)
-                    }
-                }
-            )
-            .clipShape(Capsule())
-            .overlay(
-                Capsule()
-                    .stroke(Color.primary.opacity(isCollected ? 0 : 0.2), lineWidth: 1)
-            )
+        Button { toggleCollect() } label: {
+            Label(isCollected ? "已收藏" : "收藏", systemImage: isCollected ? "checkmark" : "plus")
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DetailCinemaActionStyle(onArtwork: !viewModel.isPlaying))
     }
-    
-    @ViewBuilder
-    private func infoRow(_ label: String, _ value: String) -> some View {
-        if !value.isEmpty {
-            HStack(alignment: .top, spacing: 4) {
-                Text(label)
-                    .font(.caption)
-                    .foregroundColor(.gray)
-                    .frame(width: 36, alignment: .leading)
-                Text(value)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .lineLimit(2)
-            }
-        }
-    }
-    
+
     // MARK: - 线路选择
     
-    @ViewBuilder
     private var flagSelector: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("播放线路")
-                .font(.system(size: 16, weight: .bold))
-                .foregroundColor(.primary)
-            
-            flagScrollView
-        }
-        .padding(15)
-        .glassCard(cornerRadius: AppTheme.glassRadius)
-    }
-
-    @ViewBuilder
-    private var flagScrollView: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                ForEach(viewModel.flags, id: \.self) { flag in
-                    flagButton(flag)
+        Menu {
+            ForEach(viewModel.flags, id: \.self) { flag in
+                Button {
+                    viewModel.selectFlag(flag)
+                    if viewModel.isPlaying { saveHistoryForCurrentEpisode() }
+                } label: {
+                    if viewModel.selectedFlag == flag {
+                        Label(flag, systemImage: "checkmark")
+                    } else { Text(flag) }
                 }
             }
+        } label: {
+            HStack(spacing: 10) {
+                Text("线路").foregroundStyle(.secondary)
+                Text(viewModel.selectedFlag).lineLimit(1)
+                Image(systemName: "chevron.down").font(.caption)
+            }
+            .font(.subheadline.weight(.medium))
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.15)))
         }
+        .menuStyle(.borderlessButton)
+        .frame(maxWidth: 320, alignment: .trailing)
+        .accessibilityLabel("播放线路：\(viewModel.selectedFlag)")
     }
 
-    @ViewBuilder
-    private func flagButton(_ flag: String) -> some View {
-        Button {
-            withAnimation {
-                viewModel.selectFlag(flag)
-            }
-            if viewModel.isPlaying {
-                saveHistoryForCurrentEpisode()
-            }
-        } label: {
-            Text(flag)
-                .font(.system(size: 14, weight: viewModel.selectedFlag == flag ? .bold : .medium))
-                .foregroundColor(viewModel.selectedFlag == flag ? .white : .secondary)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(
-                    ZStack {
-                        if viewModel.selectedFlag == flag {
-                            AppTheme.accentGradient
-                        } else {
-                            Color.primary.opacity(0.05)
-                        }
-                    }
-                )
-                .clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
-    }
-    
     // MARK: - 清晰度选择
     
-    @ViewBuilder
     private var qualitySelector: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("视频清晰度")
-                .font(.system(size: 16, weight: .bold))
-                .foregroundColor(.primary)
-            
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    ForEach(viewModel.qualityOptions) { option in
-                        qualityButton(option)
+        HStack(spacing: 12) {
+            Text("清晰度").font(.subheadline).foregroundStyle(.secondary)
+            Menu {
+                ForEach(viewModel.qualityOptions) { option in
+                    Button {
+                        viewModel.selectQuality(option)
+                        if viewModel.isPlaying { saveHistoryForCurrentEpisode() }
+                    } label: {
+                        if viewModel.selectedQualityId == option.id {
+                            Label(option.name, systemImage: "checkmark")
+                        } else { Text(option.name) }
                     }
                 }
+            } label: {
+                Label(viewModel.qualityOptions.first { $0.id == viewModel.selectedQualityId }?.name ?? "自动",
+                      systemImage: "chevron.down")
+                    .font(.subheadline).frame(minHeight: 44)
             }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            Spacer(minLength: 0)
         }
-        .padding(15)
-        .glassCard(cornerRadius: AppTheme.glassRadius)
+        .accessibilityLabel("视频清晰度")
     }
-    
-    @ViewBuilder
-    private func qualityButton(_ option: PlaybackQualityOption) -> some View {
-        Button {
-            withAnimation {
-                viewModel.selectQuality(option)
-            }
-            if viewModel.isPlaying {
-                saveHistoryForCurrentEpisode()
-            }
-        } label: {
-            Text(option.name)
-                .font(.system(size: 14, weight: viewModel.selectedQualityId == option.id ? .bold : .medium))
-                .foregroundColor(viewModel.selectedQualityId == option.id ? .white : .secondary)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(
-                    ZStack {
-                        if viewModel.selectedQualityId == option.id {
-                            AppTheme.accentGradient
-                        } else {
-                            Color.primary.opacity(0.05)
-                        }
-                    }
-                )
-                .clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
-    }
-    
+
     // MARK: - 剧集列表
     
     private var episodeSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("选集播放")
-                .font(.system(size: 16, weight: .bold))
-                .foregroundColor(.primary)
-                .padding(.horizontal, 20)
-            
+        VStack(alignment: .leading, spacing: 16) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 16) {
+                    episodeHeading
+                    Spacer(minLength: 16)
+                    if viewModel.flags.count > 1 { flagSelector }
+                }
+                VStack(alignment: .leading, spacing: 12) {
+                    episodeHeading
+                    if viewModel.flags.count > 1 { flagSelector }
+                }
+            }
+            if viewModel.hasQualityChoices { qualitySelector }
             EpisodeListView(
                 episodes: viewModel.currentEpisodes,
                 selectedIndex: viewModel.selectedEpisodeIndex,
                 onSelect: { index in
-                    withAnimation {
-                        viewModel.selectEpisode(index: index)
-                    }
+                    viewModel.selectEpisode(index: index)
                     saveHistoryForCurrentEpisode()
-                }
+                },
+                horizontalPadding: 0
             )
         }
+        .padding(.horizontal, 28)
+        .padding(.top, 28)
     }
-    
-    // MARK: - 简介
-    
-    private func descriptionSection(_ des: String) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("影片简介")
-                .font(.system(size: 16, weight: .bold))
-                .foregroundColor(.primary)
-            
-            Text(des)
-                .font(.system(size: 14))
-                .foregroundColor(.secondary)
-                .lineSpacing(4)
-                .lineLimit(nil)
+
+    private var episodeHeading: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(viewModel.currentEpisodes.count > 1 ? "剧集" : "播放资源")
+                .font(.title2.bold())
+            if viewModel.currentEpisodes.count > 1 {
+                Text("共 \(viewModel.currentEpisodes.count) 集")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
         }
-        .padding(15)
-        .glassCard(cornerRadius: AppTheme.glassRadius)
     }
 
     private var canPlayNextEpisode: Bool {
@@ -675,6 +552,9 @@ struct FullScreenPlayerView: View {
     var mpvController: MPVPlayerController? = nil
     var onCloseRequested: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+    #if os(iOS)
+    @State private var rotatedToLandscapeOnEnter = false
+    #endif
     
     var body: some View {
         ZStack {
@@ -688,38 +568,60 @@ struct FullScreenPlayerView: View {
                 onProgressChanged: onProgressChanged,
                 onPlaybackEnded: onPlaybackEnded,
                 onToggleFullScreen: {
-                    if let onCloseRequested {
-                        onCloseRequested()
-                    } else {
-                        dismiss()
-                    }
+                    closeFullScreen()
                 },
+                isFullScreen: true,
                 canPlayNext: canPlayNext,
                 onPlayNext: onPlayNext,
                 systemController: systemController,
                 vlcController: vlcController,
                 mpvController: mpvController
             )
-                .ignoresSafeArea()
-            
-            VStack {
-                HStack {
-                    Button {
-                        if let onCloseRequested {
-                            onCloseRequested()
-                        } else {
-                            dismiss()
-                        }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.title2)
-                            .foregroundColor(.white.opacity(0.8))
-                    }
-                    Spacer()
-                }
-                .padding()
-                Spacer()
-            }
+        }
+        #if os(iOS)
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .onAppear {
+            enterLandscapeIfPortraitPhone()
+        }
+        .onDisappear {
+            restorePortraitIfAutoRotated()
+        }
+        #endif
+    }
+
+    private func closeFullScreen() {
+        #if os(iOS)
+        restorePortraitIfAutoRotated()
+        #endif
+        if let onCloseRequested {
+            onCloseRequested()
+        } else {
+            dismiss()
         }
     }
+
+    #if os(iOS)
+    private func enterLandscapeIfPortraitPhone() {
+        guard UIDevice.current.userInterfaceIdiom == .phone,
+              let windowScene = activeWindowScene(),
+              windowScene.interfaceOrientation.isPortrait else { return }
+        rotatedToLandscapeOnEnter = true
+        windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight))
+    }
+
+    private func restorePortraitIfAutoRotated() {
+        guard rotatedToLandscapeOnEnter,
+              UIDevice.current.userInterfaceIdiom == .phone,
+              let windowScene = activeWindowScene() else { return }
+        rotatedToLandscapeOnEnter = false
+        windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
+    }
+
+    private func activeWindowScene() -> UIWindowScene? {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+    }
+    #endif
 }

@@ -10,7 +10,7 @@ function episode(mode = "original") {
 }
 
 async function setup(t, options = {}) {
-  const observed = { requests: [], sourceCalls: 0, saves: 0, folders: 0, rootPages: [], folderName: null, savedFiles: [] };
+  const observed = { requests: [], sourceCalls: 0, saves: 0, folders: 0, directories: [], rootPages: [], folderName: null, savedFiles: [] };
   const gateway = createGateway(loadConfig({ token: "fixture-gateway", cloudConfig: {
     quarkCookie: options.missingCookie ? "" : "fixture-cookie"
   } }), {
@@ -26,7 +26,9 @@ async function setup(t, options = {}) {
         fid: "fixture-file", share_fid_token: "fixture-fresh-file-token", file_name: "movie.mp4", size: 10 * 1024 * 1024
       }] } });
       if (url.pathname.endsWith("/file/sort")) {
-        if (url.searchParams.get("pdir_fid") !== "0") return Response.json({ data: { list: observed.savedFiles } });
+        const parent = url.searchParams.get("pdir_fid");
+        if (parent !== "0") return Response.json({ data: { list: parent === "fixture-folder-2"
+          ? observed.savedFiles : observed.directories.filter(folder => folder.parent === parent) } });
         const page = Number(url.searchParams.get("_page"));
         observed.rootPages.push(page);
         if ((options.cacheSecondPage && observed.folderName && page === 1) || options.fullRoot) {
@@ -34,17 +36,20 @@ async function setup(t, options = {}) {
             Array.from({ length: 200 }, (_, i) => ({ dir: 1, fid: `fixture-other-${i}`, file_name: `other-${i}` }))
           } });
         }
-        return Response.json({ data: { list: observed.folderName ? [{ dir: 1, fid: "fixture-cache", file_name: observed.folderName }] : [] } });
+        return Response.json({ data: { list: observed.directories.filter(folder => folder.parent === "0") } });
       }
       if (url.pathname.endsWith("/file")) {
-        observed.folders += 1;
-        observed.folderName = JSON.parse(request.body).file_name;
-        assert.doesNotMatch(observed.folderName, /fixture-cookie/);
-        return Response.json({ data: { fid: "fixture-cache" } });
+        const body = JSON.parse(request.body);
+        const fid = `fixture-folder-${observed.folders++}`;
+        observed.directories.push({ dir: 1, fid, file_name: body.file_name, parent: body.pdir_fid });
+        if (body.pdir_fid === "0") observed.folderName = body.file_name;
+        assert.doesNotMatch(body.file_name, /fixture-cookie/);
+        return Response.json({ data: { fid } });
       }
       if (url.pathname.endsWith("/share/sharepage/save")) {
         observed.saves += 1;
         assert.deepEqual(JSON.parse(request.body).fid_token_list, ["fixture-fresh-file-token"]);
+        assert.equal(JSON.parse(request.body).to_pdir_fid, "fixture-folder-2");
         return Response.json({ data: { task_id: "fixture-task" } });
       }
       if (url.pathname.endsWith("/task")) {
@@ -163,7 +168,7 @@ test("A cache folder beyond the first root page is reused instead of duplicated"
   assert.equal((await play("speed")).status, 200);
   assert.equal((await play("speed")).status, 200);
   assert.deepEqual(observed.rootPages, [1, 1, 2]);
-  assert.equal(observed.folders, 1);
+  assert.equal(observed.folders, 3);
   assert.equal(observed.saves, 1);
 });
 

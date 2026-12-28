@@ -136,7 +136,23 @@ enum HomeBrowseFacet: String, CaseIterable {
     ]
 
     /// 将来源给出的类型文本归一化为统一名称，例如「驚悚片」→「惊悚」。
+    /// 繁简转换走 ICU 转写，单次成本较高；首页每次渲染都会对全部影片的类型做归一化，
+    /// 因此按原始文本缓存结果。NSCache 线程安全，并在内存压力下自动回收。
+    private static let canonicalGenreCache: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 4096
+        return cache
+    }()
+
     static func canonicalGenre(_ raw: String) -> String {
+        let key = raw as NSString
+        if let cached = canonicalGenreCache.object(forKey: key) { return cached as String }
+        let value = computeCanonicalGenre(raw)
+        canonicalGenreCache.setObject(value as NSString, forKey: key)
+        return value
+    }
+
+    private static func computeCanonicalGenre(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         let simplified = toSimplified(trimmed)

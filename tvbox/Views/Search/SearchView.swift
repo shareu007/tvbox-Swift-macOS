@@ -7,6 +7,7 @@ struct SearchView: View {
     @StateObject private var resourceChecks = ResourceListViewModel()
     @State private var onlyPlayable = false
     @State private var didSubmitInitialSearch = false
+    @FocusState private var isSearchFocused: Bool
     private let searchOnAppear: Bool
     private let embeddedInNavigationStack: Bool
 
@@ -65,35 +66,68 @@ struct SearchView: View {
             if !viewModel.results.isEmpty {
                 searchResults
             } else if viewModel.isSearching {
-                Spacer()
-                ProgressView("正在搜索影视与网盘资源…")
-                    .tint(.orange)
-                Text("网盘资源通常需要 10–20 秒")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .padding(.top, 8)
-                Spacer()
-            } else if viewModel.keyword.isEmpty {
-                // 输入为空时显示历史；输入非空但无结果时显示提示文案。
-                searchHistorySection
-            } else if let error = viewModel.errorMessage {
-                Spacer()
                 VStack(spacing: 8) {
+                    Spacer()
+                    ProgressView("正在搜索影视与网盘资源…")
+                        .tint(.orange)
+                    Text("网盘资源通常需要 10–20 秒")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture { dismissKeyboard() }
+            } else if let error = viewModel.errorMessage {
+                VStack(spacing: 8) {
+                    Spacer()
                     Image(systemName: "magnifyingglass")
                         .font(.largeTitle)
                         .foregroundColor(.gray)
                     Text(error)
                         .font(.subheadline)
                         .foregroundColor(.secondary)
+                    Spacer()
                 }
-                Spacer()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture { dismissKeyboard() }
+            } else {
+                // 输入为空或正在打字尚未提交时保持顶部对齐并展示历史/空白区域，避免搜索框居中跳动与背景露黑。
+                searchHistorySection
             }
         }
-        .background(AppTheme.background)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(AppTheme.background.ignoresSafeArea())
         .navigationTitle("搜索")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("收起键盘") {
+                    dismissKeyboard()
+                }
+                .foregroundStyle(.orange)
+            }
+        }
         #endif
+    }
+
+    private func dismissKeyboard() {
+        isSearchFocused = false
+    }
+
+    private func cancelSearchInteraction() {
+        dismissKeyboard()
+        if viewModel.isSearching {
+            viewModel.cancelSearch()
+        } else if viewModel.results.isEmpty && !viewModel.keyword.isEmpty {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                viewModel.clearSearch()
+            }
+        }
     }
 
     // MARK: - 搜索栏
@@ -110,8 +144,10 @@ struct SearchView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 16))
                     .foregroundColor(.primary)
+                    .focused($isSearchFocused)
                     .submitLabel(.search)
                     .onSubmit {
+                        dismissKeyboard()
                         viewModel.submitSearch()
                     }
                     #if os(iOS)
@@ -140,6 +176,7 @@ struct SearchView: View {
             )
 
             Button {
+                dismissKeyboard()
                 viewModel.submitSearch()
             } label: {
                 Text("搜索")
@@ -151,7 +188,22 @@ struct SearchView: View {
                     .cornerRadius(14)
             }
             .buttonStyle(.plain)
+
+            if isSearchFocused || viewModel.isSearching {
+                Button {
+                    cancelSearchInteraction()
+                } label: {
+                    Text("取消")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 4)
+                        .frame(minHeight: 40)
+                }
+                .buttonStyle(.plain)
+                .transition(.opacity)
+            }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: isSearchFocused)
         .padding(.horizontal, 20)
         .padding(.top, 20)
         .padding(.bottom, 10)
@@ -307,6 +359,7 @@ struct SearchView: View {
                 FlowLayout(spacing: 8) {
                     ForEach(viewModel.searchHistory, id: \.self) { keyword in
                         Button {
+                            dismissKeyboard()
                             viewModel.keyword = keyword
                             viewModel.submitSearch()
                         } label: {
@@ -324,7 +377,12 @@ struct SearchView: View {
                 .padding(.horizontal, 20)
             }
 
-            Spacer()
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            dismissKeyboard()
         }
     }
 }

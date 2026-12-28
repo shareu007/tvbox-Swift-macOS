@@ -132,6 +132,16 @@ private final class MPVSession: @unchecked Sendable {
             }
         }
     }
+
+    func synchronizationForTesting() async -> (difference: Double?, audio: Double?) {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                continuation.resume(returning: (
+                    string("avsync").flatMap(Double.init),
+                    string("audio-pts").flatMap(Double.init)))
+            }
+        }
+    }
     #endif
 
     func close() { queue.async { [self] in destroy() } }
@@ -400,6 +410,10 @@ final class MPVPlayerController: ObservableObject {
     func outputSizeForTesting() async -> CGSize {
         await session?.outputSizeForTesting() ?? .zero
     }
+
+    func synchronizationForTesting() async -> (difference: Double?, audio: Double?) {
+        await session?.synchronizationForTesting() ?? (nil, nil)
+    }
     #endif
 
     func togglePause() { session?.command(["cycle", "pause"]) }
@@ -425,6 +439,31 @@ final class MPVPlayerController: ObservableObject {
         failedSubtitleIDs.removeAll()
         subtitles.statusMessage = nil
         applySubtitleSelection()
+    }
+
+    @discardableResult
+    func addLocalSubtitle(url: URL) -> Bool {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url),
+              !data.isEmpty,
+              data.count <= SourceSubtitleLoader.maximumBytes,
+              let file = try? SourceSubtitleFile(data: data, fileExtension: url.pathExtension) else {
+            subtitles.statusMessage = "无法读取该字幕文件或文件过大（上限 8 MB）"
+            return false
+        }
+        let title = url.deletingPathExtension().lastPathComponent
+        let subtitle = SourceSubtitle(
+            title: title.isEmpty ? "外挂字幕" : title,
+            url: url,
+            language: ExternalSubtitleParser.inferredLanguage(from: title)
+        )
+        sourceSubtitles.append(subtitle)
+        let id = -sourceSubtitles.count
+        subtitles.statusMessage = nil
+        subtitles.selection = .track(id)
+        session?.addSubtitle(file, subtitle: subtitle, id: id)
+        return true
     }
 
     private var sourceSubtitleTracks: [SubtitleTrack] {

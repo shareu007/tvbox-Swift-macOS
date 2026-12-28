@@ -30,10 +30,12 @@ struct HomeRecommendationSection: Identifiable, Codable {
 @MainActor
 class HomeViewModel: ObservableObject {
     /// 分类列表（包含手动注入的"推荐"分类）。
-    @Published var sorts: [MovieSort.SortData] = []
+    @Published var sorts: [MovieSort.SortData] = [] { didSet { invalidateDerivedValues() } }
     /// 当前选中的分类。
-    @Published var selectedSort: MovieSort.SortData?
-    var categoryGroups: [HomeCategoryGroup] { HomeCategoryGroup.groups(from: sorts) }
+    @Published var selectedSort: MovieSort.SortData? = nil { didSet { invalidateDerivedValues() } }
+    var categoryGroups: [HomeCategoryGroup] {
+        cachedDerived(\.categoryGroups) { HomeCategoryGroup.groups(from: sorts) }
+    }
     var selectedCategoryGroup: HomeCategoryGroup? {
         categoryGroups.first { group in group.categories.contains { $0.id == selectedSort?.id } }
     }
@@ -45,9 +47,9 @@ class HomeViewModel: ObservableObject {
     }
 
     /// 首页推荐内容（对应"推荐"分类）。
-    @Published var homeVideos: [Movie.Video] = []
+    @Published var homeVideos: [Movie.Video] = [] { didSet { invalidateDerivedValues() } }
     /// 普通分类的视频列表（分页加载）。
-    @Published var categoryVideos: [Movie.Video] = []
+    @Published var categoryVideos: [Movie.Video] = [] { didSet { invalidateDerivedValues() } }
     /// 页面加载状态（分类加载与分页共用）。
     @Published var isLoading = false
     /// 当前分类的分页页码。
@@ -56,10 +58,12 @@ class HomeViewModel: ObservableObject {
     @Published var hasMore = true
     /// 错误提示文案。
     @Published var errorMessage: String?
-    @Published private(set) var selectedFilters: [String: String] = [:]
-    @Published private(set) var recommendationSections: [HomeRecommendationSection] = []
+    @Published private(set) var selectedFilters: [String: String] = [:] { didSet { invalidateDerivedValues() } }
+    @Published private(set) var recommendationSections: [HomeRecommendationSection] = [] {
+        didSet { invalidateDerivedValues() }
+    }
     @Published private(set) var isLoadingRecommendations = false
-    @Published private(set) var recommendationFilters: [String: String] = [:]
+    @Published private(set) var recommendationFilters: [String: String] = [:] { didSet { invalidateDerivedValues() } }
     @Published private(set) var sourceRecoveryMessage: String?
     private var lastSuccessfulSource: SourceBean?
     private var unavailableSource: SourceBean?
@@ -67,23 +71,67 @@ class HomeViewModel: ObservableObject {
         selectedSort?.isRecommendation == true ? recommendationFilters : selectedFilters
     }
     var filteredHomeVideos: [Movie.Video] {
-        HomeBrowseFacet.matching(homeVideos, selections: recommendationFilters)
+        cachedDerived(\.filteredHomeVideos) {
+            HomeBrowseFacet.matching(homeVideos, selections: recommendationFilters)
+        }
     }
     var visibleRecommendationSections: [HomeRecommendationSection] {
-        recommendationSections.map { section in
-            var section = section
-            if !section.isMixed {
-                section.videos = HomeBrowseFacet.matching(section.videos, selections: localRecommendationFilters(for: section.sort))
+        cachedDerived(\.visibleRecommendationSections) {
+            recommendationSections.map { section in
+                var section = section
+                if !section.isMixed {
+                    section.videos = HomeBrowseFacet.matching(section.videos, selections: localRecommendationFilters(for: section.sort))
+                }
+                return section
             }
-            return section
         }
     }
     var displayedVideos: [Movie.Video] {
-        selectedSort?.isRecommendation == true
-            ? Self.uniqueVideos(filteredHomeVideos + visibleRecommendationSections.flatMap(\.videos))
-            : HomeBrowseFacet.matching(categoryVideos, selections: localCategoryFilters)
+        cachedDerived(\.displayedVideos) {
+            selectedSort?.isRecommendation == true
+                ? Self.uniqueVideos(filteredHomeVideos + visibleRecommendationSections.flatMap(\.videos))
+                : HomeBrowseFacet.matching(categoryVideos, selections: localCategoryFilters)
+        }
     }
     var browseFilters: [MovieSort.SortFilter] {
+        cachedDerived(\.browseFilters) { computeBrowseFilters() }
+    }
+
+    // MARK: - 派生数据缓存
+
+    /// 首页一次渲染会多次读取筛选结果，且任意 @Published 变化（如 isLoading）都会触发重绘。
+    /// 筛选依赖的输入变化时才重新计算，避免对全部影片反复做类型归一化。
+    struct DerivedValues {
+        var categoryGroups: [HomeCategoryGroup]?
+        var filteredHomeVideos: [Movie.Video]?
+        var visibleRecommendationSections: [HomeRecommendationSection]?
+        var displayedVideos: [Movie.Video]?
+        var browseFilters: [MovieSort.SortFilter]?
+    }
+    private var derivedValues = DerivedValues()
+    /// 本地筛选规则取决于当前来源类型（XML 源只做本地匹配），来源变化同样让缓存失效。
+    private var derivedSourceType: Int??
+
+    private func invalidateDerivedValues() {
+        derivedValues = DerivedValues()
+    }
+
+    private func cachedDerived<Value>(
+        _ keyPath: WritableKeyPath<DerivedValues, Value?>,
+        _ compute: () -> Value
+    ) -> Value {
+        let sourceType = currentSource()?.type
+        if derivedSourceType != .some(sourceType) {
+            derivedSourceType = .some(sourceType)
+            derivedValues = DerivedValues()
+        }
+        if let value = derivedValues[keyPath: keyPath] { return value }
+        let value = compute()
+        derivedValues[keyPath: keyPath] = value
+        return value
+    }
+
+    private func computeBrowseFilters() -> [MovieSort.SortFilter] {
         if selectedSort?.isRecommendation == true {
             let videos = homeVideos + recommendationSections.flatMap(\.videos)
             return HomeBrowseFacet.allCases
@@ -852,17 +900,24 @@ class HomeViewModel: ObservableObject {
         }
     }
     
-    /// 加载下一页
+    /// 加载下一页（手动触发，不依赖卡片位置，本地筛选隐藏了末尾影片时也能继续翻页）
     func loadMore() async {
-        guard let lastItem = categoryVideos.last else { return }
-        await loadMoreIfNeeded(currentItem: lastItem)
+        guard selectedSort?.isRecommendation != true, !categoryVideos.isEmpty else { return }
+        guard hasMore, !isLoading, let sort = selectedSort else { return }
+        await loadCategoryVideos(page: currentPage + 1, sort: sort)
     }
+
+    /// 距离列表末尾还剩多少张卡片时开始预取下一页。
+    static let loadMorePrefetchDistance = 6
     
-    /// 当最后一个元素出现时触发加载下一页
+    /// 接近列表末尾的卡片出现时预取下一页。
+    /// 以界面实际展示的（本地筛选后的）列表判断位置；否则末尾影片被筛掉时不会自动翻页。
     func loadMoreIfNeeded(currentItem: Movie.Video) async {
         guard selectedSort?.isRecommendation != true else { return }
         guard hasMore, !isLoading else { return }
-        guard categoryVideos.last?.id == currentItem.id else { return }
+        let visible = displayedVideos
+        guard let index = visible.lastIndex(where: { $0.id == currentItem.id }),
+              index >= visible.count - Self.loadMorePrefetchDistance else { return }
         guard let sort = selectedSort else { return }
         
         let nextPage = currentPage + 1

@@ -110,16 +110,19 @@ final class ResourceListViewModel: ObservableObject {
     private let verify: PlaybackVerifier
     private let now: @MainActor () -> Date
     private let resourceTimeout: Double
+    private let checkTimeout: Double
+    private var checkingBudget: HomeLoadBudget?
     private var generation = UUID()
     private var ownedTask: Task<Void, Never>?
 
-    init(now: @escaping @MainActor () -> Date = Date.init, resourceTimeout: Double = 12,
+    init(now: @escaping @MainActor () -> Date = Date.init, resourceTimeout: Double = 12, checkTimeout: Double = 30,
          verifyPlayback: @escaping PlaybackVerifier = ResourceListViewModel.verifyMedia,
          loadDetail: @escaping DetailLoader = ResourceListViewModel.fetchDetail) {
         self.loadDetail = loadDetail
         self.now = now
         self.verify = verifyPlayback
         self.resourceTimeout = resourceTimeout
+        self.checkTimeout = checkTimeout
     }
 
     static func verifyMedia(_ info: VodInfo) async throws -> ResourcePlaybackVerification {
@@ -172,8 +175,17 @@ final class ResourceListViewModel: ObservableObject {
     func cancelChecking() {
         ownedTask?.cancel()
         ownedTask = nil
+        checkingBudget?.cancel()
+        checkingBudget = nil
         generation = UUID()
-        states = states.filter { $0.value.isComplete }
+        states = states.compactMapValues { state in
+            switch state {
+            case .checking: return nil
+            case .checkingMedia(let info, let date):
+                return .ready(info, checkedAt: date, playback: .needsPlayback("已停止抽检，可直接播放确认"))
+            default: return state
+            }
+        }
         isChecking = false
     }
 
@@ -197,8 +209,11 @@ final class ResourceListViewModel: ObservableObject {
 
     func check(_ resources: [Movie.Video], refresh: Bool = false, verifyPlayback: Bool = false) async {
         guard !Task.isCancelled else { return }
+        checkingBudget?.cancel()
         let token = UUID()
         generation = token
+        let budget = HomeLoadBudget(seconds: checkTimeout, requestSeconds: resourceTimeout)
+        checkingBudget = budget
         isChecking = true
         var seen = Set<String>()
         let unique = resources.filter { seen.insert($0.resourceID).inserted }
@@ -209,17 +224,21 @@ final class ResourceListViewModel: ObservableObject {
         }
         totalCount = unique.count
         completedCount = unique.count - pending.count
-        for video in pending { states[video.resourceID] = .checking }
+        for video in pending {
+            if let info = previous[video.resourceID]?.detail, let date = previous[video.resourceID]?.checkedAt {
+                states[video.resourceID] = .checkingMedia(info, checkedAt: date)
+            } else {
+                states[video.resourceID] = .checking
+            }
+        }
         let loader = loadDetail
         let now = now
         let verifier = verify
-        let timeout = resourceTimeout
         await withTaskGroup(of: (String, ResourceCheckState).self) { group in
             var iterator = pending.makeIterator()
             func enqueue(_ video: Movie.Video) {
                 group.addTask {
-                    let budget = await HomeLoadBudget(seconds: timeout, requestSeconds: timeout)
-                    var loadedInfo: VodInfo?
+                    var loadedInfo = previous[video.resourceID]?.detail
                     let state: ResourceCheckState
                     do {
                         try Task.checkCancellation()
@@ -254,12 +273,11 @@ final class ResourceListViewModel: ObservableObject {
                             state = .failed(error is HomeLoadBudget.Failure ? "读取剧集超时，可重新检查" : error.localizedDescription)
                         }
                     }
-                    await budget.cancel()
                     return (video.resourceID, state)
                 }
             }
             for _ in 0..<3 {
-                if let video = iterator.next() { enqueue(video) }
+                if !budget.isFinished, let video = iterator.next() { enqueue(video) }
             }
             for await (id, state) in group {
                 guard !Task.isCancelled, generation == token else {
@@ -268,15 +286,22 @@ final class ResourceListViewModel: ObservableObject {
                 }
                 states[id] = state
                 completedCount += 1
-                if let video = iterator.next() { enqueue(video) }
+                if !budget.isFinished, let video = iterator.next() { enqueue(video) }
             }
         }
         guard generation == token else { return }
-        if Task.isCancelled {
-            for video in pending {
-                if states[video.resourceID]?.isComplete == false { states[video.resourceID] = nil }
+        budget.cancel()
+        checkingBudget = nil
+        for video in pending {
+            switch states[video.resourceID] {
+            case .checking:
+                states[video.resourceID] = Task.isCancelled ? nil : .failed("已到检查时限，可直接打开详情或重新检查")
+            case .checkingMedia(let info, let date):
+                states[video.resourceID] = .ready(info, checkedAt: date, playback: .needsPlayback("抽检已结束，可直接播放确认"))
+            default: break
             }
         }
+        completedCount = unique.filter { states[$0.resourceID]?.isComplete == true }.count
         isChecking = false
     }
 }

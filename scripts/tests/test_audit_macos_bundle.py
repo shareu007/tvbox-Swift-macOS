@@ -57,6 +57,19 @@ class BundlePrivacyTests(unittest.TestCase):
         (self.resources / "external").symlink_to(self.temp.name)
         self.assertEqual(len(self.check()), 1)
 
+    def testIOSRootPresetsAreAuditedInsteadOfMacResources(self):
+        (self.bundle / "TVBoxPresets.json").write_text("[]")
+        self.assertEqual(audit.audit_bundle(self.bundle, [], "TVBoxPresets.json"), [])
+        (self.bundle / "TVBoxPresets.json").write_text('[{"url":"https://example.test/config"}]')
+        self.assertEqual(audit.audit_bundle(self.bundle, [], "TVBoxPresets.json"),
+                         [("TVBoxPresets.json", "nonempty interface presets")])
+
+    def testIOSRuntimeAndCredentialFilesAreRejected(self):
+        (self.bundle / "TVBoxPresets.json").write_text("[]")
+        (self.bundle / "history.sqlite").touch()
+        (self.bundle / "embedded.mobileprovision").touch()
+        self.assertEqual(len(audit.audit_bundle(self.bundle, [], "TVBoxPresets.json")), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

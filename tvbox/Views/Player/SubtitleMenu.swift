@@ -3,11 +3,20 @@ import SwiftUI
 struct SubtitleMenu: View {
     @ObservedObject var state: SubtitleState
     var onSelect: (SubtitleSelection) -> Void
+    var onAddExternalSubtitle: (() -> Void)? = nil
 
     var body: some View {
         Menu {
             choice("自动（优先中文）", selection: .automatic)
             choice("关闭字幕", selection: .off)
+            if let onAddExternalSubtitle {
+                Divider()
+                Button {
+                    onAddExternalSubtitle()
+                } label: {
+                    Label("添加外挂字幕…", systemImage: "plus.circle")
+                }
+            }
             Divider()
             if let message = state.statusMessage { Text(message) }
             if state.tracks.isEmpty {

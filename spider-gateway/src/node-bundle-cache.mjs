@@ -90,7 +90,7 @@ export class NodeBundleCache {
     this.timeoutMs = options.nodeBundleDownloadTimeoutMs;
     this.inflight = new Map();
     this.completed = new Map();
-    this.artifactCacheTTLms = options.artifactCacheTTLms || 30_000;
+    this.artifactCacheTTLms = options.artifactCacheTTLms || 300_000;
     this.artifactCacheEntries = options.artifactCacheEntries || 32;
   }
 
@@ -136,11 +136,18 @@ export class NodeBundleCache {
     const requestedURL = parsed.url;
     let bundleURL = requestedURL;
     let expectedMD5 = null;
+    let manifestError = null;
     if (requestedURL.pathname.endsWith(".js.md5")) {
-      const manifest = await this.#fetchText(requestedURL, 1024, parsed.authorization);
-      const match = manifest.trim().match(/^[a-fA-F0-9]{32}$/);
-      if (!match) throw new GatewayError("INVALID_BUNDLE_MANIFEST", "CatVod MD5 manifest is invalid", 422);
-      expectedMD5 = match[0].toLowerCase();
+      try {
+        const manifest = await this.#fetchText(requestedURL, 1024, parsed.authorization);
+        const match = manifest.trim().match(/^[a-fA-F0-9]{32}$/);
+        if (!match) throw new GatewayError("INVALID_BUNDLE_MANIFEST", "CatVod MD5 manifest is invalid", 422);
+        expectedMD5 = match[0].toLowerCase();
+      } catch (error) {
+        const fallbackCodes = new Set(["BUNDLE_DOWNLOAD_TIMEOUT", "BUNDLE_DOWNLOAD_FAILED", "BUNDLE_DNS_FAILED"]);
+        if (!fallbackCodes.has(error?.code)) throw error;
+        manifestError = error;
+      }
       bundleURL = new URL(requestedURL);
       bundleURL.pathname = bundleURL.pathname.slice(0, -4);
       assertAllowedURL(bundleURL, this.allowedURLs, this.allowHTTP);
@@ -162,6 +169,9 @@ export class NodeBundleCache {
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
     }
+
+    // Never download an unverified script when the manifest failed to fetch.
+    if (manifestError) throw manifestError;
 
     const temporaryPath = path.join(this.cacheDir, `.${cacheKey}.${randomUUID()}.part`);
     try {

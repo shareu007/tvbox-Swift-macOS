@@ -6,6 +6,9 @@ import Combine
 /// 负责初始化 SwiftData 容器，并将全局状态 `AppState` 注入到根视图。
 @main
 struct tvboxApp: App {
+    @Environment(\.scenePhase) private var scenePhase
+    /// 记录是否进入过后台，切回前台时主动恢复本机回环监听与连接池。
+    @State private var wasInBackground = false
     /// 全局运行时状态（配置加载状态、当前源、分栏布局状态等）。
     @StateObject private var appState = AppState()
     /// 网络状态监控。
@@ -19,7 +22,9 @@ struct tvboxApp: App {
             VodRecord.self,
             CacheItem.self
         ])
-        let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
+        // CloudKit sync is explicit and scoped to history/subscriptions. Keep
+        // caches and favorites in the existing local store, including signed builds.
+        let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false, cloudKitDatabase: .none)
         do {
             return try ModelContainer(for: schema, configurations: [modelConfiguration])
         } catch {
@@ -34,6 +39,32 @@ struct tvboxApp: App {
                 .environmentObject(appState)
                 .environmentObject(networkMonitor)
                 .modifier(AppAppearanceModifier())
+                .task {
+                    guard NSClassFromString("XCTestCase") == nil,
+                          ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+                    CloudSyncService.startSharedServices(context: sharedModelContainer.mainContext)
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active {
+                        if wasInBackground {
+                            wasInBackground = false
+                            NetworkManager.shared.flushConnections()
+                            NetworkManager.spiderGateway.flushConnections()
+                            #if os(iOS)
+                            MobileSpiderGateway.shared.handleAppDidBecomeActive()
+                            #endif
+                        }
+                        CloudSyncService.shared.becameActive()
+                        CloudSyncService.quark.becameActive()
+                    } else if phase == .background {
+                        wasInBackground = true
+                        #if os(iOS)
+                        MobileSpiderGateway.shared.markEnteredBackground()
+                        #endif
+                        CloudSyncService.shared.enteredBackground()
+                        CloudSyncService.quark.enteredBackground()
+                    }
+                }
         }
         .modelContainer(sharedModelContainer)
         #if os(macOS)

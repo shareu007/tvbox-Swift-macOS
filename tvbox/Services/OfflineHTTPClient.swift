@@ -1,18 +1,49 @@
 import Foundation
 
-/// Streams network chunks straight to disk. Each request has an isolated
-/// session: account cookies are supplied explicitly, never read from Safari.
-struct OfflineHTTPClient {
-    let configuration: URLSessionConfiguration
+/// Streams network chunks straight to disk. All transfers share one session so
+/// HLS segments reuse TCP/TLS (and HTTP/2) connections instead of handshaking
+/// for every file. The session keeps no cookies, credentials or cache, so
+/// account cookies are only ever supplied explicitly, never read from Safari
+/// or shared between requests.
+final class OfflineHTTPClient: @unchecked Sendable {
+    /// App-wide client used by the download queue.
+    static let shared = OfflineHTTPClient()
 
-    init(configuration: URLSessionConfiguration = .ephemeral) { self.configuration = configuration }
+    /// Two concurrent downloads with four parallel HLS segments each.
+    static let maximumConnectionsPerHost = 8
+
+    let configuration: URLSessionConfiguration
+    private let session: URLSession
+
+    init(configuration: URLSessionConfiguration = .ephemeral) {
+        let config = configuration.copy() as! URLSessionConfiguration
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 24 * 60 * 60
+        config.httpMaximumConnectionsPerHost = Self.maximumConnectionsPerHost
+        self.configuration = config
+        // Delegate callbacks for every transfer run on this serial queue; each
+        // transfer's mutable state is confined to it.
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        queue.name = "com.tvbox.offline-http"
+        self.session = URLSession(configuration: config, delegate: nil, delegateQueue: queue)
+    }
+
+    deinit {
+        session.finishTasksAndInvalidate()
+    }
 
     func download(_ url: URL, headers: [String: String], to file: URL,
                   maximumBytes: Int64 = 100 * 1024 * 1024 * 1024, resume: Bool = true,
                   progress: @escaping (Int64, Int64?) -> Void = { _, _ in }) async throws -> HTTPURLResponse {
         guard SourceSubtitleParser.isRemoteURL(url) else { throw OfflineDownloadError.invalidURL }
         func perform(resume: Bool) async throws -> HTTPURLResponse {
-            let transfer = OfflineHTTPTransfer(configuration: configuration, url: url, headers: headers,
+            let transfer = OfflineHTTPTransfer(session: session, url: url, headers: headers,
                                                file: file, maximumBytes: maximumBytes, resume: resume, progress: progress)
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { transfer.start($0) }
@@ -40,7 +71,7 @@ private struct OfflineResumeMetadata: Codable {
 }
 
 private final class OfflineHTTPTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let configuration: URLSessionConfiguration
+    private let session: URLSession
     private let url: URL
     private let headers: [String: String]
     private let file: URL
@@ -65,9 +96,9 @@ private final class OfflineHTTPTransfer: NSObject, URLSessionDataDelegate, @unch
     private var bodyLimit: Int64
     private var metadataURL: URL { file.appendingPathExtension("resume.json") }
 
-    init(configuration: URLSessionConfiguration, url: URL, headers: [String: String], file: URL,
+    init(session: URLSession, url: URL, headers: [String: String], file: URL,
          maximumBytes: Int64, resume: Bool, progress: @escaping (Int64, Int64?) -> Void) {
-        self.configuration = configuration
+        self.session = session
         self.url = url
         self.headers = headers
         self.file = file
@@ -97,19 +128,10 @@ private final class OfflineHTTPTransfer: NSObject, URLSessionDataDelegate, @unch
             request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
             request.setValue(validator, forHTTPHeaderField: "If-Range")
         }
-        let config = configuration.copy() as! URLSessionConfiguration
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.urlCredentialStorage = nil
-        config.urlCache = nil
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 24 * 60 * 60
-        config.httpMaximumConnectionsPerHost = 4
-        let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = 1
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
         let newTask = session.dataTask(with: request)
+        // A task-specific delegate receives this transfer's callbacks on the
+        // shared session; the task retains it until completion.
+        newTask.delegate = self
         task = newTask
         newTask.resume()
     }
@@ -199,7 +221,6 @@ private final class OfflineHTTPTransfer: NSObject, URLSessionDataDelegate, @unch
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         try? handle?.close()
         handle = nil
-        defer { session.finishTasksAndInvalidate() }
         guard let continuation else { return }
         self.continuation = nil
         if let failure = failure ?? error { continuation.resume(throwing: failure); return }

@@ -1,4 +1,3 @@
-#if os(macOS)
 import Foundation
 import SwiftUI
 import WebKit
@@ -26,12 +25,12 @@ enum CloudDriveLoginProvider: String, Identifiable {
     }
 
     var scanInstruction: String {
-        "请使用\(title)手机 App 扫描网页中的官方二维码，并在手机上确认登录"
+        "请在官方网页完成登录；也可使用\(title) App 扫码确认"
     }
 }
 
 enum CloudDriveLoginCredentialExtractor {
-    static func quarkCookie(from cookies: [HTTPCookie]) -> String? {
+    static func quarkCookie(from cookies: [HTTPCookie], requiringAccountID: Bool = false) -> String? {
         let now = Date()
         let quarkCookies = cookies.filter { cookie in
             let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
@@ -45,6 +44,10 @@ enum CloudDriveLoginCredentialExtractor {
                 && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }) else {
             return nil
+        }
+        if requiringAccountID {
+            let identifiers = Set(quarkCookies.filter { $0.name == "__uid" }.map(\.value).filter { !$0.isEmpty })
+            guard identifiers.count == 1 else { return nil }
         }
 
         let cookieHeader = quarkCookies
@@ -145,11 +148,19 @@ struct CloudDriveWebLoginView: View {
             .padding(.horizontal, 16)
             .frame(height: 42)
         }
+        #if os(macOS)
         .frame(minWidth: 900, minHeight: 680)
+        #endif
     }
 }
 
-private struct CloudDriveLoginWebView: NSViewRepresentable {
+#if os(macOS)
+private typealias CloudDriveWebViewRepresentable = NSViewRepresentable
+#else
+private typealias CloudDriveWebViewRepresentable = UIViewRepresentable
+#endif
+
+private struct CloudDriveLoginWebView: CloudDriveWebViewRepresentable {
     let provider: CloudDriveLoginProvider
     @Binding var status: String
     let onCredential: (String) -> Void
@@ -158,21 +169,36 @@ private struct CloudDriveLoginWebView: NSViewRepresentable {
         Coordinator(provider: provider, status: $status, onCredential: onCredential)
     }
 
-    func makeNSView(context: Context) -> WKWebView {
+    private func makeWebView(coordinator: Coordinator) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        #if os(iOS)
+        configuration.defaultWebpagePreferences.preferredContentMode = .desktop
+        #endif
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.navigationDelegate = context.coordinator
-        context.coordinator.attach(to: webView)
+        webView.navigationDelegate = coordinator
+        coordinator.attach(to: webView)
         webView.load(URLRequest(url: provider.loginURL))
         return webView
     }
 
+    #if os(macOS)
+    func makeNSView(context: Context) -> WKWebView { makeWebView(coordinator: context.coordinator) }
     func updateNSView(_ webView: WKWebView, context: Context) {}
+    #else
+    func makeUIView(context: Context) -> WKWebView { makeWebView(coordinator: context.coordinator) }
+    func updateUIView(_ webView: WKWebView, context: Context) {}
+    #endif
 
-    static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+    #if os(macOS)
+    static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) { dismantle(webView, coordinator: coordinator) }
+    #else
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) { dismantle(webView, coordinator: coordinator) }
+    #endif
+
+    private static func dismantle(_ webView: WKWebView, coordinator: Coordinator) {
         coordinator.stop()
         webView.navigationDelegate = nil
         webView.stopLoading()
@@ -234,7 +260,7 @@ private struct CloudDriveLoginWebView: NSViewRepresentable {
             switch provider {
             case .quark:
                 webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
-                    guard let credential = CloudDriveLoginCredentialExtractor.quarkCookie(from: cookies) else {
+                    guard let credential = CloudDriveLoginCredentialExtractor.quarkCookie(from: cookies, requiringAccountID: true) else {
                         return
                     }
                     self?.complete(with: credential)
@@ -279,4 +305,3 @@ private struct CloudDriveLoginWebView: NSViewRepresentable {
         """
     }
 }
-#endif

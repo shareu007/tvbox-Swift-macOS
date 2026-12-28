@@ -19,7 +19,7 @@ function reusable(value, action) {
 // Session-local directory responses: no player-response cache or disk persistence.
 // Coalesce pending reads even when a caller explicitly requests fresh details.
 export class CatVodResponseCache {
-  constructor({ ttlMs = 15000, maxEntries = 64, maxBytes = 2 * 1024 * 1024, now = () => performance.now() } = {}) {
+  constructor({ ttlMs = 60_000, maxEntries = 128, maxBytes = 4 * 1024 * 1024, now = () => performance.now() } = {}) {
     this.ttlMs = ttlMs;
     this.maxEntries = maxEntries;
     this.maxBytes = maxBytes;

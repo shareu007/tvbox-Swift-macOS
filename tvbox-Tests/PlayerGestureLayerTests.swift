@@ -166,3 +166,27 @@ struct SeekTargetClampingTests {
         }
     }
 }
+
+#if os(iOS)
+@Suite("DetailView landscape player layout bounds")
+struct DetailLandscapePlayerLayoutTests {
+    @Test("Landscape player width stays bounded so controls and fullscreen button remain on screen")
+    @MainActor
+    func landscapePlayerWidthFitsViewport() {
+        let sizes: [CGSize] = [
+            CGSize(width: 568, height: 288),  // iPhone SE landscape
+            CGSize(width: 734, height: 330),  // iPhone 15 landscape
+            CGSize(width: 852, height: 393),  // iPhone 15 full bounds
+            CGSize(width: 1180, height: 760)  // iPad landscape
+        ]
+        for size in sizes {
+            let width = DetailView.landscapePlayerWidth(for: size)
+            #expect(width > 0)
+            #expect(width <= size.width * 0.62 + 0.01)
+            #expect(size.width - width >= 200, "Right detail panel should retain usable width for \(size)")
+            let fittedHeight = min(size.height, width * 9.0 / 16.0)
+            #expect(fittedHeight <= size.height, "16:9 player height must never overflow landscape viewport height")
+        }
+    }
+}
+#endif

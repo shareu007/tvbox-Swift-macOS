@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import Combine
 
 /// 设置 ViewModel
 @MainActor
@@ -46,7 +47,7 @@ class SettingsViewModel: ObservableObject {
     @Published var pendingMultiRepoSelection: PendingMultiRepoSelection?
     /// 最近输入过的 API 历史。
     @Published var apiHistory: [String] = []
-    /// 用户成功加载过的点播配置列表，保存在本机私有设置文件中。
+    /// 本机保存的点播配置列表，开启 iCloud 后参与跨设备同步。
     @Published var savedVodConfigs: [SavedVodConfig] = []
     /// 最近一次配置协议与兼容性检测结果。
     @Published var configInspectionResult: VodConfigInspectionResult?
@@ -60,6 +61,8 @@ class SettingsViewModel: ObservableObject {
     @Published var vlcBufferMode: VLCBufferMode = .defaultMode
     /// 快进/快退步长（秒）。
     @Published var playTimeStep: Int = 10
+    /// 系统播放器画中画开关（默认开启）。
+    @Published var isPictureInPictureEnabled: Bool = true
     /// 缓存占用展示文本。
     @Published var cacheSizeString: String = "0 KB"
     
@@ -75,6 +78,8 @@ class SettingsViewModel: ObservableObject {
     let configPresets: [TVBoxConfigPreset] = TVBoxConfigPreset.all
     /// 多仓库选择前记录是否需要在最终加载后展示检测结果。
     private var presentsInspectionAfterPendingSelection = false
+    private var cloudSyncObserver: AnyCancellable?
+    private var lastSavedLiveURL = ""
 
     /// 当前点播地址匹配到的用户配置。
     var selectedSavedVodConfig: SavedVodConfig? {
@@ -103,6 +108,7 @@ class SettingsViewModel: ObservableObject {
             for: .liveURL,
             migratingLegacyKey: HawkConfig.LIVE_API_URL
         )
+        lastSavedLiveURL = liveApiUrl
         loadSavedVodConfigs(migratingCurrentURL: savedVod)
         loadApiHistory()
         let hasLegacyPlayer = defaults.object(forKey: HawkConfig.PLAY_TYPE) != nil
@@ -132,7 +138,21 @@ class SettingsViewModel: ObservableObject {
         
         let savedStep = defaults.integer(forKey: HawkConfig.PLAY_TIME_STEP)
         playTimeStep = savedStep > 0 ? savedStep : 10
+        if defaults.object(forKey: HawkConfig.PLAY_PIP_ENABLED) == nil {
+            isPictureInPictureEnabled = true
+        } else {
+            isPictureInPictureEnabled = defaults.bool(forKey: HawkConfig.PLAY_PIP_ENABLED)
+        }
         refreshCacheSize()
+        cloudSyncObserver = NotificationCenter.default.publisher(for: .cloudSyncApplied)
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in
+                guard let self else { return }
+                self.savedVodConfigs = SavedVodConfig.decode(from: PrivateSettingsStore.value(for: .savedVodConfigs))
+                    .sorted { $0.lastUsedAt > $1.lastUsedAt }
+                let live = PrivateSettingsStore.value(for: .liveURL)
+                if self.liveApiUrl == self.lastSavedLiveURL { self.liveApiUrl = live }
+                self.lastSavedLiveURL = live
+            }
     }
 
     /// 确认检测结果后，再执行输入窗口的关闭动作。
@@ -207,6 +227,8 @@ class SettingsViewModel: ObservableObject {
             )
             vodApiUrl = trimmedVod
             liveApiUrl = trimmedLive
+            lastSavedLiveURL = trimmedLive
+            NotificationCenter.default.post(name: .cloudSyncLocalChanged, object: nil)
             addToApiHistory(trimmedVod)
             addToApiHistory(resolvedLive)
             let inspection = Self.inspectLoadedConfig(
@@ -337,7 +359,8 @@ class SettingsViewModel: ObservableObject {
         let normalizedLoaded = ApiConfig.normalizeConfigUrl(apiConfig.configUrl)
         guard apiConfig.isLoaded,
               !normalizedCurrent.isEmpty,
-              normalizedCurrent == normalizedLoaded else {
+              normalizedCurrent == normalizedLoaded,
+              Self.matchingSavedConfig(for: vodApiUrl, in: savedVodConfigs) != nil else {
             return
         }
 
@@ -427,25 +450,33 @@ class SettingsViewModel: ObservableObject {
     /// 读取用户配置列表，并把升级前已经保存的当前点播地址纳入列表。
     private func loadSavedVodConfigs(migratingCurrentURL currentURL: String) {
         let stored = PrivateSettingsStore.value(for: .savedVodConfigs)
-        savedVodConfigs = SavedVodConfig.decode(from: stored)
+        let restored = Self.restoreSavedVodConfigs(stored: stored, currentURL: currentURL)
+        savedVodConfigs = restored.configs
+        if restored.needsPersistence { try? persistSavedVodConfigs() }
+    }
+
+    static func restoreSavedVodConfigs(stored: String, currentURL: String) -> (configs: [SavedVodConfig], needsPersistence: Bool) {
+        var configs = SavedVodConfig.decode(from: stored)
             .sorted { $0.lastUsedAt > $1.lastUsedAt }
 
         let trimmedURL = currentURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedURL.isEmpty else { return }
+        guard !trimmedURL.isEmpty else { return (configs, false) }
 
         var needsPersistence = false
-        for index in savedVodConfigs.indices
+        for index in configs.indices
         where ["待检测", "待重新加载检测"].contains(
-            savedVodConfigs[index].configurationProtocol
+            configs[index].configurationProtocol
         ) {
-            savedVodConfigs[index].configurationProtocol = Self.inferredConfigurationProtocol(
-                for: savedVodConfigs[index].url
+            configs[index].configurationProtocol = Self.inferredConfigurationProtocol(
+                for: configs[index].url
             )
             needsPersistence = true
         }
 
-        if Self.matchingSavedConfig(for: trimmedURL, in: savedVodConfigs) == nil {
-            savedVodConfigs.insert(
+        // An existing (even empty) list may reflect a synchronized deletion.
+        // Only migrate the current URL when no list has ever been persisted.
+        if stored.isEmpty, Self.matchingSavedConfig(for: trimmedURL, in: configs) == nil {
+            configs.insert(
                 SavedVodConfig(
                     name: SavedVodConfig.displayName(for: trimmedURL),
                     url: trimmedURL,
@@ -457,9 +488,7 @@ class SettingsViewModel: ObservableObject {
             needsPersistence = true
         }
 
-        if needsPersistence {
-            try? persistSavedVodConfigs()
-        }
+        return (configs, needsPersistence)
     }
 
     /// 新增或更新配置检测信息，并将最近使用项放到列表首位。
@@ -494,6 +523,7 @@ class SettingsViewModel: ObservableObject {
     private func persistSavedVodConfigs() throws {
         let encoded = try SavedVodConfig.encode(savedVodConfigs)
         try PrivateSettingsStore.save(encoded, for: .savedVodConfigs)
+        NotificationCenter.default.post(name: .cloudSyncLocalChanged, object: nil)
     }
 
     // MARK: - API 历史
@@ -539,6 +569,12 @@ class SettingsViewModel: ObservableObject {
         guard step > 0 else { return }
         playTimeStep = step
         UserDefaults.standard.set(step, forKey: HawkConfig.PLAY_TIME_STEP)
+    }
+
+    /// 设置系统播放器画中画开关
+    func setPictureInPictureEnabled(_ enabled: Bool) {
+        isPictureInPictureEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: HawkConfig.PLAY_PIP_ENABLED)
     }
     
     /// 设置点播播放器内核

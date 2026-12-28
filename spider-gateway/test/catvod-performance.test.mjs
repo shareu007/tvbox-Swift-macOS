@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { CatVodManager } from '../src/catvod-manager.mjs';
 import { CatVodResponseCache } from '../src/catvod-response-cache.mjs';
+import { NodeBundleCache } from '../src/node-bundle-cache.mjs';
 import { requiresPlaybackConfirmation } from '../src/readonly-player.mjs';
 
 const artifact = {
@@ -104,4 +106,70 @@ test('cloud routes, flags, descriptors and share links stay pending even inside 
   ]) assert.equal(requiresPlaybackConfirmation(site, args), true);
   assert.equal(requiresPlaybackConfirmation({ api: '/spider/wogg/3' }, { id: 'opaque' }), true);
   assert.equal(requiresPlaybackConfirmation(site, { id: 'opaque', flag: '在线' }), false);
+});
+
+test('slow async provider timeout does not kill the CatVod session or fail concurrent sites', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'catvod-slow-iso-'));
+  const bundlePath = path.join(root, 'slow.js');
+  await writeFile(bundlePath, `
+    var A=null,B=1,D={};async function C(t){A={
+      register(){},async ready(){},async close(){},
+      inject(){const respond=value=>({body:JSON.stringify(value),statusCode:200,json(){return value;}});return {
+        get:async()=>respond({video:{sites:[{key:"slow",api:"/spider/slow/3"},{key:"fast",api:"/spider/fast/3"}]}}),
+        post(route){return {payload:async()=>{
+          if(route.endsWith("/init"))return respond({});
+          if(route.includes("/slow/"))await new Promise(resolve=>setTimeout(resolve,1200));
+          return respond({list:[{vod_id:route,vod_name:"ok"}]});
+        }};}
+      };}
+    },A.register(D),A.listen({port:process.env.DEV_HTTP_PORT||0,host:"127.0.0.1"})}async function E(){A&&(await A.close()),A=null}0&&(module.exports={start,stop});
+  `);
+  const manager = await setup(t, { workerTimeoutMs: 400 });
+  const slowArtifact = { path: bundlePath, digest: 'slow-isolation-fixture' };
+  const slowSite = { key: 'slow', api: '/spider/slow/3', ext: '' };
+  const fastSite = { key: 'fast', api: '/spider/fast/3', ext: '' };
+  // Warm session once.
+  await manager.catalog(slowArtifact);
+  const initialSession = manager.sessions.get(slowArtifact.digest);
+  const [slowResult, fastResult] = await Promise.allSettled([
+    manager.invoke(slowArtifact, slowSite, 'search', { keyword: 'test' }),
+    manager.invoke(slowArtifact, fastSite, 'search', { keyword: 'test' })
+  ]);
+  assert.equal(slowResult.status, 'rejected');
+  assert.equal(slowResult.reason?.code, 'CATVOD_TIMEOUT');
+  assert.equal(fastResult.status, 'fulfilled');
+  assert.equal(fastResult.value.list[0].vod_name, 'ok');
+  assert.equal(manager.sessions.get(slowArtifact.digest), initialSession,
+    'Slow async provider must not terminate the shared CatVod session');
+  await rm(root, { recursive: true, force: true });
+});
+
+test('NodeBundleCache falls back to verified cached bundle when manifest refresh fails transiently', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'bundle-fallback-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const scriptBody = Buffer.from('console.log("cached-bundle");\n');
+  const expectedMD5 = createHash('md5').update(scriptBody).digest('hex');
+  let failManifest = false;
+  const cache = new NodeBundleCache({
+    nodeBundleCacheDir: root,
+    nodeBundleAllowedURLs: ['https://example.test/index.js.md5', 'https://example.test/index.js'],
+    nodeBundleAllowPrivateNetwork: true,
+    nodeBundleMaxBytes: 1024 * 1024,
+    nodeBundleDownloadTimeoutMs: 2000,
+    artifactCacheTTLms: 1,
+    fetchValue: async url => {
+      if (String(url).endsWith('.md5')) {
+        if (failManifest) throw new Error('network unreachable');
+        return new Response(expectedMD5, { status: 200 });
+      }
+      return new Response(scriptBody, { status: 200 });
+    }
+  });
+  const first = await cache.resolve('https://example.test/index.js.md5');
+  assert.ok(first.digest);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  failManifest = true;
+  const second = await cache.resolve('https://example.test/index.js.md5');
+  assert.equal(second.digest, first.digest);
+  assert.equal(second.path, first.path);
 });

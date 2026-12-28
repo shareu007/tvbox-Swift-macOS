@@ -1,3 +1,9 @@
 // 可公开的通用构建配置。个人签名信息由可选的本机文件覆盖。
 TVBOX_IOS_BUNDLE_ID = com.tvbox.app
+TVBOX_MACOS_BUNDLE_ID = com.tvbox.app.macos
+TVBOX_MACOS_CODE_SIGN_IDENTITY = -
+TVBOX_ICLOUD_ENABLED = NO
+TVBOX_ICLOUD_CONTAINER = iCloud.com.tvbox.app
+TVBOX_IOS_ENTITLEMENTS = tvbox/tvbox-iOS.entitlements
+TVBOX_MACOS_ENTITLEMENTS = tvbox/tvbox-macOS.entitlements
 #include? "Local/Signing.xcconfig"

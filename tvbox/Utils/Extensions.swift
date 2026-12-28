@@ -25,6 +25,7 @@ struct HawkConfig {
     static let PLAY_DECODE_MODE = "play_decode_mode"
     static let PLAY_VLC_BUFFER_MODE = "play_vlc_buffer_mode"
     static let PLAY_TIME_STEP = "play_time_step"
+    static let PLAY_PIP_ENABLED = "play_pip_enabled"
     static let HOME_REC_STYLE = "home_rec_style"
     static let HISTORY_NUM = "history_num"
     static let SEARCH_HISTORY = "search_history"
@@ -289,7 +290,7 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
     @ViewBuilder let content: (Image) -> Content
     @ViewBuilder let placeholder: () -> Placeholder
     
-    @State private var loadedImage: PlatformImage?
+    @State private var loaded: (url: URL, image: PlatformImage)?
     
     init(
         url: URL?,
@@ -301,9 +302,15 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
         self.placeholder = placeholder
     }
     
+    private var currentImage: PlatformImage? {
+        guard let url else { return nil }
+        if let loaded, loaded.url == url { return loaded.image }
+        return ImageCache.shared.get(for: url)
+    }
+
     var body: some View {
         Group {
-            if let image = loadedImage {
+            if let image = currentImage {
                 #if os(macOS)
                 content(Image(nsImage: image))
                 #else
@@ -316,18 +323,18 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
         .task(id: url) {
             await loadImage()
         }
-        // 不在 onDisappear 清空 loadedImage：列表滚动复用时会闪回占位图。
+        // 不在 onDisappear 清空已加载图片：列表滚动复用时会闪回占位图。
         // 内存由 ImageCache(NSCache) 在压力下自动回收，@State 随视图身份释放。
     }
     
     private func loadImage() async {
         guard let url = url else {
-            loadedImage = nil
+            loaded = nil
             return
         }
         
         if let cached = ImageCache.shared.get(for: url) {
-            loadedImage = cached
+            loaded = (url, cached)
             return
         }
         
@@ -335,10 +342,10 @@ struct CachedAsyncImage<Content: View, Placeholder: View>: View {
             let image = try await ImageLoader.shared.load(url: url)
             guard !Task.isCancelled else { return }
             ImageCache.shared.set(image, for: url)
-            loadedImage = image
+            loaded = (url, image)
         } catch {
             guard !Task.isCancelled else { return }
-            loadedImage = nil
+            if loaded?.url == url { loaded = nil }
         }
     }
 }
@@ -365,6 +372,17 @@ final class ImageLoader {
     private let session: URLSession
     private let urlCache: URLCache
     private let thumbnailMaxPixelSize: CGFloat = 420
+    private var inFlightLoads: [URL: InFlightLoad] = [:]
+    private var recentFailures: [URL: (error: ImageLoadError, date: Date)] = [:]
+
+    private struct InFlightLoad {
+        let id: UUID
+        let task: Task<PlatformImage, Error>
+        var waiters: Int
+    }
+    
+    private static let failureCooldown: TimeInterval = 30
+    private static let maxFailureEntries = 256
     
     init(configuration: URLSessionConfiguration = .default) {
         let config = (configuration.copy() as? URLSessionConfiguration) ?? configuration
@@ -472,6 +490,92 @@ final class ImageLoader {
 
     func load(url: URL) async throws -> PlatformImage {
         let request = try Self.makeImageRequest(url: url)
+        try Task.checkCancellation()
+
+        let now = Date()
+        if let failure = recentFailures[url] {
+            if now.timeIntervalSince(failure.date) < Self.failureCooldown {
+                throw failure.error
+            }
+            recentFailures.removeValue(forKey: url)
+        }
+
+        let loadID: UUID
+        let loadTask: Task<PlatformImage, Error>
+        if var existing = inFlightLoads[url] {
+            existing.waiters += 1
+            inFlightLoads[url] = existing
+            loadID = existing.id
+            loadTask = existing.task
+        } else {
+            let id = UUID()
+            let task = Task { @MainActor in
+                try await self.performLoad(request: request)
+            }
+            inFlightLoads[url] = InFlightLoad(id: id, task: task, waiters: 1)
+            loadID = id
+            loadTask = task
+        }
+
+        do {
+            let image = try await withTaskCancellationHandler {
+                try await loadTask.value
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.cancelWaiter(for: url, id: loadID)
+                }
+            }
+            finishInFlight(for: url, id: loadID)
+            try Task.checkCancellation()
+            return image
+        } catch {
+            finishInFlight(for: url, id: loadID)
+            try Task.checkCancellation()
+            if let imageError = error as? ImageLoadError, Self.shouldCacheFailure(imageError) {
+                recordFailure(imageError, for: url)
+            }
+            throw error
+        }
+    }
+
+    private func cancelWaiter(for url: URL, id: UUID) {
+        guard var entry = inFlightLoads[url], entry.id == id else { return }
+        entry.waiters -= 1
+        if entry.waiters <= 0 {
+            inFlightLoads.removeValue(forKey: url)
+            entry.task.cancel()
+        } else {
+            inFlightLoads[url] = entry
+        }
+    }
+
+    private func finishInFlight(for url: URL, id: UUID) {
+        guard let entry = inFlightLoads[url], entry.id == id else { return }
+        inFlightLoads.removeValue(forKey: url)
+    }
+
+    private func recordFailure(_ error: ImageLoadError, for url: URL) {
+        if recentFailures.count >= Self.maxFailureEntries, recentFailures[url] == nil {
+            let now = Date()
+            recentFailures = recentFailures.filter { now.timeIntervalSince($0.value.date) < Self.failureCooldown }
+            if recentFailures.count >= Self.maxFailureEntries,
+               let oldest = recentFailures.min(by: { $0.value.date < $1.value.date })?.key {
+                recentFailures.removeValue(forKey: oldest)
+            }
+        }
+        recentFailures[url] = (error, Date())
+    }
+
+    private static func shouldCacheFailure(_ error: ImageLoadError) -> Bool {
+        switch error {
+        case .invalidURL, .invalidData, .responseTooLarge:
+            return true
+        case .httpError(let statusCode):
+            return !isRetryableImageError(error, statusCode: statusCode)
+        }
+    }
+
+    private func performLoad(request: URLRequest) async throws -> PlatformImage {
         var lastError: Error = ImageLoadError.invalidData
         let totalAttempts = Self.maxImageRetries + 1
         
@@ -528,10 +632,10 @@ final class ImageLoader {
             } catch {
                 lastError = error
                 if error.isNetworkConnectionError && attempt < totalAttempts - 1 {
-                    try? await Task.sleep(nanoseconds: UInt64(Self.imageRetryDelay * 1_000_000_000))
+                    try await Task.sleep(nanoseconds: UInt64(Self.imageRetryDelay * 1_000_000_000))
                     continue
                 }
-                if attempt >= totalAttempts - 1 { throw error }
+                throw error
             }
         }
         
@@ -548,6 +652,7 @@ final class ImageLoader {
     
     func clearCache() {
         urlCache.removeAllCachedResponses()
+        recentFailures.removeAll()
     }
 
     static func validateImagePayload(

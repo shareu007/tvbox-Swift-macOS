@@ -1,4 +1,3 @@
-#if os(macOS)
 import SwiftUI
 
 struct CloudDriveSettingsView: View {
@@ -28,6 +27,10 @@ struct CloudDriveSettingsView: View {
                 }
 
                 Text("123 网盘无需登录凭据。夸克 Cookie 和阿里 Token 只保存在本机 Application Support 私有目录，不会触发钥匙串认证，也不会随项目上传到 GitHub。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                Label("夸克播放转存目录：TVBox/播放缓存", systemImage: "folder")
                     .font(.caption)
                     .foregroundColor(.secondary)
 
@@ -98,7 +101,9 @@ struct CloudDriveSettingsView: View {
                 aliToken = credential
                 try CloudDriveCredentialStore.save(credential, for: .aliToken)
             }
+            #if os(macOS)
             EmbeddedSpiderGateway.shared.stop()
+            #endif
             isError = false
             message = "\(provider.title)扫码登录成功，凭据已保存到本机私有目录"
             loginProvider = nil
@@ -112,7 +117,9 @@ struct CloudDriveSettingsView: View {
         do {
             try CloudDriveCredentialStore.save(quarkCookie, for: .quarkCookie)
             try CloudDriveCredentialStore.save(aliToken, for: .aliToken)
+            #if os(macOS)
             EmbeddedSpiderGateway.shared.stop()
+            #endif
             isError = false
             message = "已安全保存；下次网盘请求会自动使用新凭据"
         } catch {
@@ -121,4 +128,3 @@ struct CloudDriveSettingsView: View {
         }
     }
 }
-#endif

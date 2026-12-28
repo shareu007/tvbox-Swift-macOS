@@ -203,6 +203,7 @@ actor CacheStore {
             }
             
             try context.save()
+            NotificationCenter.default.post(name: .cloudSyncLocalChanged, object: nil)
         } catch {
             print("写入播放记录失败: \(error)")
         }
@@ -227,9 +228,20 @@ actor CacheStore {
         do {
             try context.delete(model: VodRecord.self)
             try context.save()
+            NotificationCenter.default.post(name: .cloudSyncLocalChanged, object: nil,
+                                            userInfo: ["clearedHistory": true])
         } catch {
             print("清空历史记录失败: \(error)")
         }
+    }
+
+    @MainActor
+    func removeRecord(_ record: VodRecord, context: ModelContext) {
+        do {
+            context.delete(record)
+            try context.save()
+            NotificationCenter.default.post(name: .cloudSyncLocalChanged, object: nil)
+        } catch { print("删除历史记录失败: \(error)") }
     }
     
     @MainActor

@@ -125,16 +125,74 @@ final class ImageLoaderTests: XCTestCase {
         XCTAssertNil(request.url?.user)
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Basic ZGVtbzpzZWNyZXQ=")
     }
+
+    func testNonRetryableStatusFailsWithoutRetryingAndNegativeCachesUntilCleared() async throws {
+        var requestCount = 0
+        ImageRequestStub.respondWithStatus = { _ in
+            requestCount += 1
+            return (404, Data())
+        }
+        defer { ImageRequestStub.respondWithStatus = nil }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ImageRequestStub.self]
+        let loader = ImageLoader(configuration: configuration)
+        let url = try XCTUnwrap(URL(string: "https://image.example/missing.png"))
+
+        for _ in 0..<2 {
+            do {
+                _ = try await loader.load(url: url)
+                XCTFail("Expected HTTP 404 failure")
+            } catch ImageLoadError.httpError(let code) {
+                XCTAssertEqual(code, 404)
+            }
+        }
+        XCTAssertEqual(requestCount, 1, "404 must not retry or re-request within cooldown")
+
+        loader.clearCache()
+        _ = try? await loader.load(url: url)
+        XCTAssertEqual(requestCount, 2, "clearCache should reset negative cache")
+    }
+
+    func testConcurrentLoadsForSameURLCoalesceIntoOneRequest() async throws {
+        var requestCount = 0
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==")!
+        ImageRequestStub.respond = { _ in
+            requestCount += 1
+            return png
+        }
+        defer { ImageRequestStub.respond = nil }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ImageRequestStub.self]
+        let loader = ImageLoader(configuration: configuration)
+        let url = try XCTUnwrap(URL(string: "https://image.example/shared.png"))
+
+        async let first = loader.load(url: url)
+        async let second = loader.load(url: url)
+        let (img1, img2) = try await (first, second)
+        XCTAssertGreaterThan(img1.size.width, 0)
+        XCTAssertGreaterThan(img2.size.width, 0)
+        XCTAssertEqual(requestCount, 1)
+    }
 }
 
 private final class ImageRequestStub: URLProtocol {
     nonisolated(unsafe) static var respond: ((URLRequest) throws -> Data)?
+    nonisolated(unsafe) static var respondWithStatus: ((URLRequest) throws -> (Int, Data))?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         do {
-            let data = try Self.respond!(request)
-            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+            let status: Int
+            let data: Data
+            if let respondWithStatus = Self.respondWithStatus {
+                (status, data) = try respondWithStatus(request)
+            } else {
+                status = 200
+                data = try Self.respond!(request)
+            }
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil,
                                            headerFields: ["Content-Type": "image/png"])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)

@@ -166,3 +166,17 @@ enum VLCBufferMode: Int, CaseIterable, Identifiable {
         }
     }
 }
+
+/// Timing options shared by the native player and the slow-render regression.
+enum VLCPlaybackTiming {
+    // Keep libVLC's clock synchronization and jitter correction enabled.
+    static let instanceOptions: [String] = []
+
+    static func mediaOptions(isLive: Bool, bufferMode: VLCBufferMode) -> [String] {
+        // VOD must catch up to the audio clock after slow decoding/rendering.
+        // Forbidding late-frame drops queues old pictures and accumulates lag.
+        let drop = !isLive || bufferMode.enableFrameDrop
+        return [drop ? "drop-late-frames" : "no-drop-late-frames",
+                drop ? "skip-frames" : "no-skip-frames"]
+    }
+}

@@ -66,6 +66,14 @@ fi
 
 # A Release build can retain N_OSO debug-map entries with local object paths.
 # Remove debug symbols before signing/distribution; keep the separate dSYM local.
+cloud_sync_enabled="$(/usr/libexec/PlistBuddy -c 'Print :TVBoxCloudSyncEnabled' "${APP_PATH}/Contents/Info.plist" 2>/dev/null || true)"
+case "$cloud_sync_enabled" in
+    YES|yes|true|1)
+        echo "❌ iCloud 构建需要保留 Apple 签名及描述文件，不能用本脚本重新签为 ad-hoc。" >&2
+        echo "   请按 docs/icloud-sync.md 通过 Xcode 归档、导出签名版本。构建产物已保留。" >&2
+        exit 1
+        ;;
+esac
 xcrun strip -S "${APP_PATH}/Contents/MacOS/TVBox"
 codesign --force --sign - --timestamp=none \
     --entitlements tvbox/tvbox-macOS.entitlements "$APP_PATH"

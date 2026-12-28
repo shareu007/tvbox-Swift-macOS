@@ -374,7 +374,7 @@ class ApiConfig: ObservableObject {
     /// 1) 修正 https:/xxx 之类的单斜杠写法；
     /// 2) 将 github.com/.../blob/... 转为 raw.githubusercontent.com/...；
     /// 3) 兼容 gh-proxy + github/blob 的嵌套代理地址。
-    static func normalizeConfigUrl(_ rawUrl: String) -> String {
+    nonisolated static func normalizeConfigUrl(_ rawUrl: String) -> String {
         let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return trimmed }
         
@@ -391,7 +391,7 @@ class ApiConfig: ObservableObject {
         return fixedScheme
     }
     
-    private static func fixMalformedSchemeIfNeeded(_ urlString: String) -> String {
+    private nonisolated static func fixMalformedSchemeIfNeeded(_ urlString: String) -> String {
         let fixedHttps = urlString.replacingOccurrences(
             of: #"^https:/(?!/)"#,
             with: "https://",
@@ -404,7 +404,7 @@ class ApiConfig: ObservableObject {
         )
     }
     
-    private static func normalizeGhProxyWrappedUrl(_ urlString: String) -> String? {
+    private nonisolated static func normalizeGhProxyWrappedUrl(_ urlString: String) -> String? {
         guard let components = URLComponents(string: urlString),
               let host = components.host?.lowercased(),
               host.contains("gh-proxy") else {
@@ -434,7 +434,7 @@ class ApiConfig: ObservableObject {
         return rebuilt
     }
     
-    private static func convertGitHubBlobUrlToRaw(_ urlString: String) -> String? {
+    private nonisolated static func convertGitHubBlobUrlToRaw(_ urlString: String) -> String? {
         guard let components = URLComponents(string: urlString),
               let host = components.host?.lowercased(),
               host == "github.com" || host == "www.github.com" else {
@@ -528,6 +528,9 @@ class ApiConfig: ObservableObject {
     /// 返回 nil 表示不是多仓库入口；返回数组表示是多仓库入口（数组可能为空）。
     func fetchMultiRepoOptions(from apiUrl: String) async throws -> [MultiRepoOption]? {
         let normalizedUrl = Self.normalizeConfigUrl(apiUrl)
+        // A script is executed by the local engine, never parsed as a JSON
+        // repository index. Avoid downloading it twice during initial setup.
+        if SpiderGatewayService.isCatVodBundleURL(normalizedUrl) { return nil }
         let jsonStr = try await fetchConfigText(from: normalizedUrl)
         let cleanedJson = Self.stripJsonComments(jsonStr)
         

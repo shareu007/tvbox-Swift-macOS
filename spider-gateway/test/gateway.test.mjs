@@ -719,19 +719,25 @@ test("Quark detail replaces an expired indexed share with a working same-title s
   assert.equal(requests.filter((url) => url.includes("/share/sharepage/token")).length, 2);
 });
 
-test("Quark player saves into an account-specific cache and selects the highest available quality", async () => {
+test("Quark player saves under TVBox playback cache and selects the highest available quality", async () => {
   const cookie = "__puus=session; kps=login";
   const requests = [];
+  const directories = [];
   const fetchValue = async (url, options) => {
     const value = new URL(url);
     const body = options.body ? JSON.parse(options.body) : undefined;
     requests.push({ url: value, body, headers: options.headers });
+    if (value.pathname.endsWith("/share/sharepage/detail")) {
+      return jsonResponse({ data: { list: [{ fid: "shared-file", share_fid_token: "shared-file-token",
+        file_name: "movie.mp4", size: 10 * 1024 * 1024 }] } });
+    }
     if (value.pathname.endsWith("/file/sort") && value.searchParams.get("pdir_fid") === "0") {
       return jsonResponse({ code: 0, data: { list: [] } });
     }
     if (value.pathname.endsWith("/file")) {
-      assert.equal(body.file_name, cloudPanTestSupport.quarkCacheDirectoryName(cookie));
-      return jsonResponse({ code: 0, data: { fid: "cache-directory" } });
+      const fid = `cache-directory-${directories.length}`;
+      directories.push(body);
+      return jsonResponse({ code: 0, data: { fid } });
     }
     if (value.pathname.endsWith("/file/sort")) {
       return jsonResponse({ code: 0, data: { list: [] } });
@@ -739,6 +745,7 @@ test("Quark player saves into an account-specific cache and selects the highest 
     if (value.pathname.endsWith("/share/sharepage/save")) {
       assert.deepEqual(body.fid_list, ["shared-file"]);
       assert.deepEqual(body.fid_token_list, ["shared-file-token"]);
+      assert.equal(body.to_pdir_fid, "cache-directory-2");
       return jsonResponse({ code: 0, data: { task_id: "save-task" } });
     }
     if (value.pathname.endsWith("/task")) {
@@ -780,7 +787,11 @@ test("Quark player saves into an account-specific cache and selects the highest 
   assert.equal(result.parse, 0);
   assert.equal(result.header.cookie, undefined);
   assert.equal(result.header.referer, "https://pan.quark.cn/");
-  assert.equal(requests.length, 6);
+  assert.deepEqual(directories.slice(0, 2).map(({ pdir_fid, file_name }) => ({ pdir_fid, file_name })), [
+    { pdir_fid: "0", file_name: "TVBox" }, { pdir_fid: "cache-directory-0", file_name: "播放缓存" }
+  ]);
+  assert.equal(directories[2].pdir_fid, "cache-directory-1");
+  assert.equal(requests.length, 11);
 });
 
 test("Quark playback only sends account cookies to Quark domains", () => {

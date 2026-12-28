@@ -144,7 +144,7 @@ private struct OfflinePlaybackView: View {
                 #if os(iOS)
                 guard !fullScreen else { return }
                 #endif
-                system.stop(); vlc.stop(); mpv.stop()
+                system.stopIfNotInPictureInPicture(); vlc.stop(); mpv.stop()
             }
             #if os(iOS)
             .fullScreenCover(isPresented: $fullScreen) {

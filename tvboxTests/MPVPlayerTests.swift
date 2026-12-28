@@ -44,6 +44,35 @@ final class MPVPlayerTests: XCTestCase {
     }
 
     #if os(macOS) && canImport(Libmpv)
+    func testSustainedLocalAudioVideoSynchronization() async throws {
+        guard let path = ProcessInfo.processInfo.environment["TVBOX_AVSYNC_MEDIA_PATH"] else {
+            throw XCTSkip("Set TVBOX_AVSYNC_MEDIA_PATH to run the three-minute local media diagnostic")
+        }
+        let controller = MPVPlayerController()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 540),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        controller.play(url: URL(fileURLWithPath: path), decodeMode: .hardware)
+        window.contentView = controller.canvas
+        window.orderFront(nil)
+        defer { controller.stop(); window.orderOut(nil); window.contentView = nil }
+        try await waitUntil(controller) { controller.currentTimeSeconds > 1 }
+        var differences: [Double] = []
+        for sample in 0..<190 {
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+            let stats = await controller.synchronizationForTesting()
+            if let difference = stats.difference { differences.append(abs(difference)) }
+            XCTAssertNotNil(stats.audio, "The diagnostic must exercise an active audio track")
+            XCTAssertEqual(controller.decoder, "videotoolbox", "The diagnostic must render a decoded video track")
+            if sample % 30 == 0 {
+                print("[AVSync] mpv second=\(sample) difference=\(stats.difference ?? .nan)")
+            }
+        }
+        XCTAssertEqual(differences.count, 190)
+        let tail = differences.suffix(30).sorted()
+        XCTAssertLessThan(tail[tail.count * 9 / 10], 0.15, "Audio/video must remain synchronized after three minutes")
+        XCTAssertLessThan(differences.max() ?? .infinity, 0.5)
+    }
+
     func testAudioDeviceNotificationAfterPlayerTeardown() async throws {
         // Mono initialization fails in CoreAudio on the affected macOS version.
         // Before the backport, the next device notification crashes in hotplug_cb.

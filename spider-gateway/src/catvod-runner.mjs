@@ -121,7 +121,8 @@ export async function resolvePlayerResult(site, result, episodeID, fetchValue = 
       : "https://www.xb6v.com/";
     const episodeURL = new URL(episodeID, configuredBase);
     const pageResponse = await fetchValue(episodeURL, {
-      headers: { "user-agent": "Mozilla/5.0" }
+      headers: { "user-agent": "Mozilla/5.0" },
+      signal: AbortSignal.timeout(10_000)
     });
     if (!pageResponse.ok) return normalized;
     const page = await readBoundedText(pageResponse);
@@ -130,7 +131,8 @@ export async function resolvePlayerResult(site, result, episodeID, fetchValue = 
 
     const frameURL = new URL(htmlAttribute(frameMatch[1]), episodeURL);
     const frameResponse = await fetchValue(frameURL, {
-      headers: { "user-agent": "Mozilla/5.0", referer: episodeURL.href }
+      headers: { "user-agent": "Mozilla/5.0", referer: episodeURL.href },
+      signal: AbortSignal.timeout(10_000)
     });
     if (!frameResponse.ok) return normalized;
     const frame = await readBoundedText(frameResponse);
@@ -161,12 +163,11 @@ export function createSiteRequestQueue() {
   };
 }
 
-async function main() {
-  const bundlePath = process.argv[2];
+export async function runCatVod(bundlePath, options = {}) {
   if (!bundlePath) throw new Error("Bundle path is required");
   // fd 3 is a dedicated control channel. Third-party bundles may write logs to
   // stdout even after console is replaced, so stdout cannot carry protocol data.
-  const writeLine = (value) => writeSync(3, value);
+  const writeLine = options.writeLine || ((value) => writeSync(3, value));
   const log = (...values) => process.stderr.write(`${values.map(String).join(" ").slice(0, 2048)}\n`);
   console.log = log;
   console.info = log;
@@ -177,7 +178,8 @@ async function main() {
 
   const source = await readFile(bundlePath, "utf8");
   const patched = patchBundle(source);
-  const localRequire = createRequire(pathToFileURL(bundlePath));
+  const baseRequire = createRequire(pathToFileURL(bundlePath));
+  const localRequire = options.wrapRequire ? options.wrapRequire(baseRequire) : baseRequire;
   new Function("require", "module", "exports", patched)(localRequire, { exports: {} }, {});
   if (!globalThis.__catvodExports?.start) throw new Error("CatVod start export is unavailable");
   // Account credentials remain in the trusted Gateway parent process. Remote
@@ -229,10 +231,30 @@ async function main() {
       : result;
   }
 
-  const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  async function runWithTimeout(operation, timeoutMs) {
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return operation();
+    let timer;
+    try {
+      return await Promise.race([
+        operation(),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const error = new Error("CatVod execution timed out");
+            error.code = "CATVOD_TIMEOUT";
+            reject(error);
+          }, timeoutMs);
+          timer.unref?.();
+        })
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const lines = readline.createInterface({ input: options.input || process.stdin, crlfDelay: Infinity });
   const active = new Set();
   const enqueueSiteRequest = createSiteRequestQueue();
-  const maximumConcurrentRequests = 6;
+  const maximumConcurrentRequests = 10;
   for await (const line of lines) {
     const task = (async () => {
       let message;
@@ -240,11 +262,12 @@ async function main() {
         message = JSON.parse(line);
         const result = await enqueueSiteRequest(
           message.site?.api || "__catalog__",
-          () => handle(message)
+          () => runWithTimeout(() => handle(message), message.timeoutMs)
         );
         writeLine(`${JSON.stringify({ id: message.id, ok: true, result })}\n`);
       } catch (error) {
-        writeLine(`${JSON.stringify({ id: message?.id, ok: false, code: "CATVOD_ERROR", message: error.message || "CatVod execution failed" })}\n`);
+        const code = error?.code === "CATVOD_TIMEOUT" ? "CATVOD_TIMEOUT" : "CATVOD_ERROR";
+        writeLine(`${JSON.stringify({ id: message?.id, ok: false, code, message: error.message || "CatVod execution failed" })}\n`);
       }
     })();
     active.add(task);
@@ -255,12 +278,11 @@ async function main() {
   await globalThis.__catvodExports.stop?.();
 }
 
-startParentWatchdog(async () => {
-  await globalThis.__catvodExports?.stop?.();
-});
-
 if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
-  main().catch((error) => {
+  startParentWatchdog(async () => {
+    await globalThis.__catvodExports?.stop?.();
+  });
+  runCatVod(process.argv[2]).catch((error) => {
     process.stderr.write(`${error.stack || error}\n`);
     process.exitCode = 1;
   });

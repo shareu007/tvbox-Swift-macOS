@@ -7,40 +7,127 @@ import AppKit
 import UIKit
 #endif
 
-/// 跨平台播放器：macOS 使用 AVPlayerView，避免 SwiftUI.VideoPlayer 在 macOS 的崩溃问题
+/// 跨平台播放器：使用无原生控件的 AVPlayerLayer（iOS / macOS 均支持自定义控制栏与系统画中画）。
 struct PlatformVideoPlayer: View {
     let player: AVPlayer
+    var pictureInPicture: SystemPictureInPictureController? = nil
     
     var body: some View {
         #if os(macOS)
-        MacOSPlayerView(player: player)
+        MacOSPlayerView(player: player, pictureInPicture: pictureInPicture)
         #else
-        VideoPlayer(player: player)
+        IOSPlayerView(player: player, pictureInPicture: pictureInPicture)
         #endif
     }
 }
 
+#if os(iOS)
+private struct IOSPlayerView: UIViewRepresentable {
+    let player: AVPlayer
+    var pictureInPicture: SystemPictureInPictureController?
+
+    final class Coordinator {
+        var pictureInPicture: SystemPictureInPictureController?
+        init(pictureInPicture: SystemPictureInPictureController?) {
+            self.pictureInPicture = pictureInPicture
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(pictureInPicture: pictureInPicture)
+    }
+
+    func makeUIView(context: Context) -> AVPlayerLayerUIView {
+        let view = AVPlayerLayerUIView()
+        view.backgroundColor = .black
+        view.playerLayer.videoGravity = .resizeAspect
+        view.playerLayer.player = player
+        pictureInPicture?.attach(to: view.playerLayer)
+        return view
+    }
+
+    func updateUIView(_ uiView: AVPlayerLayerUIView, context: Context) {
+        context.coordinator.pictureInPicture = pictureInPicture
+        if uiView.playerLayer.player !== player {
+            uiView.playerLayer.player = player
+        }
+        pictureInPicture?.attach(to: uiView.playerLayer)
+    }
+
+    static func dismantleUIView(_ uiView: AVPlayerLayerUIView, coordinator: Coordinator) {
+        if coordinator.pictureInPicture?.isActive != true {
+            coordinator.pictureInPicture?.detach(from: uiView.playerLayer)
+            uiView.playerLayer.player = nil
+        }
+    }
+}
+
+private final class AVPlayerLayerUIView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+}
+#endif
+
 #if os(macOS)
 private struct MacOSPlayerView: NSViewRepresentable {
     let player: AVPlayer
-    
-    func makeNSView(context: Context) -> AVPlayerView {
-        let view = AVPlayerView()
-        view.controlsStyle = .none
-        view.showsFullScreenToggleButton = false
-        view.videoGravity = .resizeAspect
-        view.player = player
-        return view
-    }
-    
-    func updateNSView(_ nsView: AVPlayerView, context: Context) {
-        if nsView.player !== player {
-            nsView.player = player
+    var pictureInPicture: SystemPictureInPictureController?
+
+    final class Coordinator {
+        var pictureInPicture: SystemPictureInPictureController?
+        init(pictureInPicture: SystemPictureInPictureController?) {
+            self.pictureInPicture = pictureInPicture
         }
     }
-    
-    static func dismantleNSView(_ nsView: AVPlayerView, coordinator: ()) {
-        nsView.player = nil
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(pictureInPicture: pictureInPicture)
+    }
+
+    func makeNSView(context: Context) -> AVPlayerLayerNSView {
+        let view = AVPlayerLayerNSView(frame: .zero)
+        view.playerLayer.player = player
+        pictureInPicture?.attach(to: view.playerLayer)
+        return view
+    }
+
+    func updateNSView(_ nsView: AVPlayerLayerNSView, context: Context) {
+        context.coordinator.pictureInPicture = pictureInPicture
+        if nsView.playerLayer.player !== player {
+            nsView.playerLayer.player = player
+        }
+        pictureInPicture?.attach(to: nsView.playerLayer)
+    }
+
+    static func dismantleNSView(_ nsView: AVPlayerLayerNSView, coordinator: Coordinator) {
+        if coordinator.pictureInPicture?.isActive != true {
+            coordinator.pictureInPicture?.detach(from: nsView.playerLayer)
+            nsView.playerLayer.player = nil
+        }
+    }
+}
+
+private final class AVPlayerLayerNSView: NSView {
+    let playerLayer = AVPlayerLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        playerLayer.videoGravity = .resizeAspect
+        playerLayer.backgroundColor = NSColor.black.cgColor
+        playerLayer.frame = bounds
+        layer?.addSublayer(playerLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        playerLayer.frame = bounds
+        CATransaction.commit()
     }
 }
 #endif
@@ -49,12 +136,18 @@ private struct MacOSPlayerView: NSViewRepresentable {
 @MainActor
 final class SystemPlayerSessionController: ObservableObject {
     let subtitles = SystemSubtitleController()
+    let pictureInPicture = SystemPictureInPictureController()
     var isActuallyPlaying: Bool { player?.timeControlStatus == .playing }
     fileprivate var player: AVPlayer?
     fileprivate var mediaURLString: String?
     fileprivate var mediaHeaders: [String: String] = [:]
+
+    #if DEBUG
+    var playerForTesting: AVPlayer? { player }
+    #endif
     
     func setPlayer(_ newPlayer: AVPlayer, urlString: String, headers: [String: String]) {
+        pictureInPicture.cancelDeferredStop()
         if player !== newPlayer {
             player?.pause()
             player?.replaceCurrentItem(with: nil)
@@ -63,8 +156,19 @@ final class SystemPlayerSessionController: ObservableObject {
         mediaURLString = urlString
         mediaHeaders = headers
     }
+
+    /// 退出详情页时若正在画中画播放，保留播放器直到画中画结束再释放。
+    func stopIfNotInPictureInPicture() {
+        if pictureInPicture.deferStopUntilPictureInPictureEnds({ [weak self] in
+            self?.stop()
+        }) {
+            return
+        }
+        stop()
+    }
     
     func stop() {
+        pictureInPicture.reset()
         subtitles.reset()
         let stoppingPlayer = player
         player?.pause()
@@ -90,6 +194,7 @@ struct PlayerView: View {
     var onProgressChanged: ((Double, Double?) -> Void)? = nil
     var onPlaybackEnded: (() -> Void)? = nil
     var onToggleFullScreen: (() -> Void)? = nil
+    var isFullScreen: Bool = false
     var canPlayNext: Bool = false
     var onPlayNext: (() -> Void)? = nil
     var systemController: SystemPlayerSessionController? = nil
@@ -118,10 +223,12 @@ struct PlayerView: View {
                 AVPlayerContentView(
                     urlString: urlString,
                     headers: headers,
+                    sourceSubtitles: sourceSubtitles,
                     startPosition: startPosition,
                     onProgressChanged: onProgressChanged,
                     onPlaybackEnded: onPlaybackEnded,
                     onToggleFullScreen: onToggleFullScreen,
+                    isFullScreen: isFullScreen,
                     canPlayNext: canPlayNext,
                     onPlayNext: onPlayNext,
                     sharedController: systemController
@@ -139,10 +246,12 @@ struct PlayerView: View {
                 VLCVodPlayerView(
                     urlString: urlString,
                     headers: headers,
+                    sourceSubtitles: sourceSubtitles,
                     startPosition: startPosition,
                     onProgressChanged: onProgressChanged,
                     onPlaybackEnded: onPlaybackEnded,
                     onToggleFullScreen: onToggleFullScreen,
+                    isFullScreen: isFullScreen,
                     canPlayNext: canPlayNext,
                     onPlayNext: onPlayNext,
                     sharedController: vlcController
@@ -194,14 +303,17 @@ struct AVPlayerContentView: View {
     private static let supportedPlaybackRates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
     let urlString: String
     var headers: [String: String] = [:]
+    var sourceSubtitles: [SourceSubtitle] = []
     var startPosition: Double = 0
     var onProgressChanged: ((Double, Double?) -> Void)? = nil
     var onPlaybackEnded: (() -> Void)? = nil
     var onToggleFullScreen: (() -> Void)? = nil
+    var isFullScreen: Bool = false
     var canPlayNext: Bool = false
     var onPlayNext: (() -> Void)? = nil
     var sharedController: SystemPlayerSessionController? = nil
     @AppStorage(HawkConfig.PLAY_SPEED) private var savedPlaybackRate = 1.0
+    @AppStorage(HawkConfig.PLAY_PIP_ENABLED) private var pipEnabled = true
     @State private var player: AVPlayer?
     @State private var playbackEndObserver: NSObjectProtocol?
     @State private var timeObserverToken: Any?
@@ -223,18 +335,27 @@ struct AVPlayerContentView: View {
     @State private var draggingSeconds: Double = 0
     @State private var playerObservers: [NSKeyValueObservation] = []
     @State private var ownedSubtitles = SystemSubtitleController()
+    @StateObject private var ownedPictureInPicture = SystemPictureInPictureController()
     private var subtitles: SystemSubtitleController { sharedController?.subtitles ?? ownedSubtitles }
+    private var pictureInPicture: SystemPictureInPictureController { sharedController?.pictureInPicture ?? ownedPictureInPicture }
     #if os(macOS)
     @State private var sleepPreventionOwner = UUID()
     #endif
     
     @State private var videoZoomScale: CGFloat = 1.0
+    @State private var rateBeforeFastForward: Float?
+    @State private var activeExternalCaption: String?
+    @State private var showSubtitleImporter = false
+    @State private var lastProgressReportTime: Double = -1
+    @State private var isPiPSupported = AVPictureInPictureController.isPictureInPictureSupported()
+    @State private var isPiPPossible = false
+    @State private var isPiPActive = false
 
     var body: some View {
         ZStack {
             Group {
                 if let player = player {
-                    PlatformVideoPlayer(player: player)
+                    PlatformVideoPlayer(player: player, pictureInPicture: pictureInPicture)
                         #if os(iOS)
                         .scaleEffect(videoZoomScale)
                         #endif
@@ -246,6 +367,10 @@ struct AVPlayerContentView: View {
                     }
                 }
             }
+            .clipped()
+            #if os(iOS)
+            .ignoresSafeArea(edges: isFullScreen ? .all : [])
+            #endif
             #if !os(iOS)
             .onTapGesture(count: 2) {
                 onToggleFullScreen?()
@@ -293,17 +418,37 @@ struct AVPlayerContentView: View {
             PlayerGestureLayer(
                 onSeek: { offset in seek(by: offset) },
                 onTogglePlayPause: { togglePlayPauseWithOSD() },
-                onToggleControls: { wakeUpControls() },
+                onToggleControls: { toggleControlsVisibility() },
                 onZoomChanged: { scale in
                     withAnimation(.easeInOut(duration: 0.2)) {
                         videoZoomScale = scale
                     }
+                },
+                onFastForwardChanged: { active in
+                    setTemporaryFastForward(active)
                 },
                 currentTime: currentTime,
                 duration: duration
             )
         }
         #endif
+        .overlay(alignment: .bottom) {
+            if let caption = activeExternalCaption, !caption.isEmpty {
+                Text(caption)
+                    .font(.system(size: isFullScreen ? 20 : 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(3)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 8))
+                    .shadow(color: .black.opacity(0.85), radius: 2, x: 0, y: 1)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, showControls ? (isFullScreen ? 104 : 88) : (isFullScreen ? 26 : 14))
+                    .animation(.easeInOut(duration: 0.2), value: showControls)
+                    .allowsHitTesting(false)
+            }
+        }
         .overlay(alignment: .bottom) {
             GeometryReader { proxy in
                 if player != nil {
@@ -312,6 +457,28 @@ struct AVPlayerContentView: View {
                         .animation(.easeInOut(duration: 0.3), value: showControls)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 }
+            }
+            .allowsHitTesting(showControls)
+        }
+        .onReceive(subtitles.$activeExternalCaption) { caption in
+            activeExternalCaption = caption
+        }
+        .onReceive(pictureInPicture.$isSupported) { supported in
+            isPiPSupported = supported
+        }
+        .onReceive(pictureInPicture.$isPossible) { possible in
+            isPiPPossible = possible
+        }
+        .onReceive(pictureInPicture.$isActive) { active in
+            isPiPActive = active
+        }
+        .fileImporter(
+            isPresented: $showSubtitleImporter,
+            allowedContentTypes: ExternalSubtitleParser.supportedContentTypes
+        ) { result in
+            if case .success(let url) = result {
+                subtitles.addLocalSubtitle(url: url)
+                wakeUpControls()
             }
         }
         .overlay {
@@ -335,11 +502,15 @@ struct AVPlayerContentView: View {
         }
         .onAppear {
             syncRateFromSettings()
+            pictureInPicture.setEnabled(pipEnabled)
             setupPlayer()
             wakeUpControls()
             #if os(macOS)
             PlaybackSleepPreventer.shared.setPlaybackActive(isPlaying, owner: sleepPreventionOwner)
             #endif
+        }
+        .onChange(of: pipEnabled) { _, enabled in
+            pictureInPicture.setEnabled(enabled)
         }
         .onChange(of: urlString) { _, _ in
             syncRateFromSettings()
@@ -351,6 +522,9 @@ struct AVPlayerContentView: View {
             setupPlayer()
             wakeUpControls()
         }
+        .onChange(of: sourceSubtitles) { _, newValue in
+            subtitles.setSourceSubtitles(newValue)
+        }
         #if os(macOS)
         .onChange(of: isPlaying) { _, playing in
             PlaybackSleepPreventer.shared.setPlaybackActive(playing, owner: sleepPreventionOwner)
@@ -360,7 +534,7 @@ struct AVPlayerContentView: View {
             #if os(macOS)
             PlaybackSleepPreventer.shared.end(owner: sleepPreventionOwner)
             #endif
-            cleanupPlayer(keepSharedPlayer: sharedController != nil)
+            cleanupPlayer(keepSharedPlayer: sharedController != nil || pictureInPicture.isActive)
             controlsTimer?.invalidate()
             osdTimer?.invalidate()
         }
@@ -383,22 +557,6 @@ struct AVPlayerContentView: View {
            sharedController.mediaHeaders == headers,
            let sharedPlayer = sharedController.player {
             cleanupPlayer(keepSharedPlayer: true)
-            // 强制重新关联 AVPlayerItem，修复从全屏退出后 VideoPlayer 黑屏问题。
-            // SwiftUI.VideoPlayer 在复用已有 AVPlayer 时可能无法正确连接视频渲染层，
-            // 通过 replaceCurrentItem 触发内部 layer 重新绑定。
-            #if os(iOS)
-            if let currentItem = sharedPlayer.currentItem {
-                let currentTime = sharedPlayer.currentTime()
-                let wasPlaying = sharedPlayer.rate != 0
-                sharedPlayer.replaceCurrentItem(with: nil)
-                sharedPlayer.replaceCurrentItem(with: currentItem)
-                sharedPlayer.seek(to: currentTime, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-                    if wasPlaying {
-                        sharedPlayer.playImmediately(atRate: self.normalizedSavedPlaybackRate)
-                    }
-                }
-            }
-            #endif
             player = sharedPlayer
             applyPreferredPlaybackRate(to: sharedPlayer)
             bindPlayerObservers(for: sharedPlayer)
@@ -408,6 +566,7 @@ struct AVPlayerContentView: View {
         
         // 清理旧播放器
         cleanupPlayer()
+        SystemPictureInPictureController.configureAudioSessionForPlayback()
         
         // Spider 播放结果可能要求 User-Agent、Referer 或 Cookie。
         let options: [String: Any]? = headers.isEmpty
@@ -461,6 +620,7 @@ struct AVPlayerContentView: View {
                 guard currentRate > 0 else { return }
                 let normalized = Self.normalizedPlaybackRate(from: currentRate)
                 DispatchQueue.main.async {
+                    guard rateBeforeFastForward == nil else { return }
                     rate = normalized
                     if abs(savedPlaybackRate - Double(normalized)) > 0.001 {
                         savedPlaybackRate = Double(normalized)
@@ -471,6 +631,7 @@ struct AVPlayerContentView: View {
         // 监听 AVPlayerItem 状态，捕获加载失败的具体原因
         if let item = player.currentItem {
             subtitles.bind(to: item)
+            subtitles.setSourceSubtitles(sourceSubtitles)
             let itemObserver = item.observe(\.status, options: [.new]) { observedItem, _ in
                 if observedItem.status == .failed {
                     let errorDesc = observedItem.error?.localizedDescription ?? "未知错误"
@@ -558,6 +719,33 @@ struct AVPlayerContentView: View {
         showOSD(icon: isPlaying ? "pause.fill" : "play.fill")
     }
     
+    private func toggleControlsVisibility() {
+        if showControls {
+            controlsTimer?.invalidate()
+            withAnimation(.easeOut(duration: 0.25)) {
+                showControls = false
+            }
+        } else {
+            wakeUpControls()
+        }
+    }
+
+    private func setTemporaryFastForward(_ active: Bool) {
+        guard let player else { return }
+        if active {
+            guard rateBeforeFastForward == nil else { return }
+            rateBeforeFastForward = rate
+            player.defaultRate = 2.0
+            player.playImmediately(atRate: 2.0)
+        } else if let previous = rateBeforeFastForward {
+            rateBeforeFastForward = nil
+            player.defaultRate = previous
+            if player.rate > 0 {
+                player.rate = previous
+            }
+        }
+    }
+
     private func wakeUpControls() {
         withAnimation { showControls = true }
         controlsTimer?.invalidate()
@@ -592,7 +780,8 @@ struct AVPlayerContentView: View {
     }
     
     private func observePlaybackProgress(for player: AVPlayer) {
-        let interval = CMTime(seconds: 1, preferredTimescale: 2)
+        // 0.2s 采样保证外挂字幕精确同步，对外进度回调维持 1s 节流。
+        let interval = CMTime(seconds: 0.2, preferredTimescale: 600)
         timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { _ in
             reportProgress(for: player)
         }
@@ -603,6 +792,7 @@ struct AVPlayerContentView: View {
         let current = player.currentTime().seconds
         guard current.isFinite, current >= 0 else { return }
         
+        subtitles.updateTime(current)
         if !isDraggingProgress {
             self.currentTime = current
             self.draggingSeconds = current
@@ -612,7 +802,10 @@ struct AVPlayerContentView: View {
         if let rawDuration, rawDuration.isFinite, rawDuration >= 0 {
             self.duration = rawDuration
         }
-        onProgressChanged?(current, duration > 0 ? duration : nil)
+        if lastProgressReportTime < 0 || abs(current - lastProgressReportTime) >= 0.9 {
+            lastProgressReportTime = current
+            onProgressChanged?(current, duration > 0 ? duration : nil)
+        }
     }
     
     private var seekStep: Double {
@@ -734,17 +927,37 @@ struct AVPlayerContentView: View {
                 
                 Spacer()
                 
-                // 右：全屏
-                if let onToggleFullScreen {
-                    Button {
-                        wakeUpControls()
-                        onToggleFullScreen()
-                    } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 14, weight: .bold))
-                            .frame(minWidth: 36, minHeight: 36)
+                // 右：画中画 + 全屏 / 退出全屏
+                HStack(spacing: 4) {
+                    if pipEnabled && isPiPSupported {
+                        Button {
+                            wakeUpControls()
+                            pictureInPicture.toggle()
+                        } label: {
+                            Image(systemName: isPiPActive ? "pip.exit" : "pip.enter")
+                                .font(.system(size: 16, weight: .semibold))
+                                .frame(minWidth: 40, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!isPiPPossible && !isPiPActive)
+                        .opacity((isPiPPossible || isPiPActive) ? 1.0 : 0.45)
+                        .accessibilityLabel(isPiPActive ? "退出画中画" : "画中画")
                     }
-                    .buttonStyle(.plain)
+
+                    if let onToggleFullScreen {
+                        Button {
+                            wakeUpControls()
+                            onToggleFullScreen()
+                        } label: {
+                            Image(systemName: isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                                .font(.system(size: 16, weight: .bold))
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isFullScreen ? "退出全屏" : "全屏播放")
+                    }
                 }
             }
             .padding(.horizontal, 12)
@@ -877,6 +1090,21 @@ struct AVPlayerContentView: View {
                         .frame(width: 80)
                     }
                     
+                    if pipEnabled && isPiPSupported {
+                        Button {
+                            wakeUpControls()
+                            pictureInPicture.toggle()
+                        } label: {
+                            Image(systemName: isPiPActive ? "pip.exit" : "pip.enter")
+                                .font(.system(size: 15, weight: .bold))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!isPiPPossible && !isPiPActive)
+                        .opacity((isPiPPossible || isPiPActive) ? 1.0 : 0.45)
+                        .help(isPiPActive ? "退出画中画" : "画中画")
+                        .accessibilityLabel(isPiPActive ? "退出画中画" : "画中画")
+                    }
+
                     if let onToggleFullScreen {
                         Button {
                             wakeUpControls()
@@ -888,7 +1116,7 @@ struct AVPlayerContentView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .frame(width: 150, alignment: .trailing)
+                .frame(width: 185, alignment: .trailing)
             }
             .padding(.top, 8)
             #endif
@@ -918,10 +1146,17 @@ struct AVPlayerContentView: View {
     }
 
     private var subtitleMenu: some View {
-        SubtitleMenu(state: subtitles.state) { selection in
-            wakeUpControls()
-            subtitles.select(selection)
-        }
+        SubtitleMenu(
+            state: subtitles.state,
+            onSelect: { selection in
+                wakeUpControls()
+                subtitles.select(selection)
+            },
+            onAddExternalSubtitle: {
+                wakeUpControls()
+                showSubtitleImporter = true
+            }
+        )
     }
 
     private var playbackRateMenu: some View {

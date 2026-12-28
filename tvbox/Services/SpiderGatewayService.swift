@@ -130,7 +130,7 @@ struct SpiderPlaybackResult: Equatable {
 final class SpiderGatewayService {
     static let shared = SpiderGatewayService()
 
-    private let network = NetworkManager.shared
+    private let network = NetworkManager.spiderGateway
 
     private init() {}
 
@@ -147,19 +147,14 @@ final class SpiderGatewayService {
             bundleURL: bundleURL,
             replacingBundleAllowlist: true
         )
-        guard SpiderGatewaySettings.isConfigured else { throw SpiderGatewayError.notConfigured }
-        let connection = SpiderGatewaySettings.connection
-        let endpoint = connection.baseURL + "/v1/catvod/catalog"
-        let headers = connection.token.isEmpty
-            ? nil
-            : ["Authorization": "Bearer \(connection.token)"]
         let response: String
         do {
-            response = try await network.postJSON(
-                to: endpoint,
+            response = try await postGatewayRequest(
+                path: "/v1/catvod/catalog",
                 body: CatVodCatalogRequest(bundle: bundleURL),
-                headers: headers,
-                maxRetries: 0
+                bundleURL: bundleURL,
+                replacingBundleAllowlist: true,
+                retryOnConnectionDrop: true
             )
         } catch NetworkError.serverError(_, let message) {
             throw SpiderGatewayError.remote(message)
@@ -284,8 +279,22 @@ final class SpiderGatewayService {
             throw SpiderGatewayError.unsupportedAPI(source.api)
         }
         guard let jar = source.jar, !jar.isEmpty else { throw SpiderGatewayError.missingJar }
+#if os(iOS)
+        let explicitConnection: (baseURL: String, token: String)?
+        if source.api.hasPrefix("csp_") {
+            guard !SpiderGatewaySettings.savedBaseURL.isEmpty else {
+                throw SpiderGatewayError.androidJarOnMobile
+            }
+            explicitConnection = (SpiderGatewaySettings.savedBaseURL, SpiderGatewaySettings.savedToken)
+        } else {
+            try await prepareGatewayIfNeeded(bundleURL: jar)
+            explicitConnection = nil
+        }
+#else
         try await prepareGatewayIfNeeded(bundleURL: jar)
         guard SpiderGatewaySettings.isConfigured else { throw SpiderGatewayError.notConfigured }
+        let explicitConnection: (baseURL: String, token: String)? = nil
+#endif
 
         let request = SpiderInvokeRequest(
             version: 1,
@@ -299,18 +308,16 @@ final class SpiderGatewayService {
             ),
             arguments: .dict(arguments)
         )
-        let connection = SpiderGatewaySettings.connection
-        let endpoint = connection.baseURL + "/v1/spider/invoke"
-        let headers = connection.token.isEmpty
-            ? nil
-            : ["Authorization": "Bearer \(connection.token)"]
+        let isIdempotentRead = action != "player"
         let response: String
         do {
-            response = try await network.postJSON(
-                to: endpoint,
+            response = try await postGatewayRequest(
+                path: "/v1/spider/invoke",
                 body: request,
-                headers: headers,
-                maxRetries: 0
+                connectionOverride: explicitConnection,
+                bundleURL: jar,
+                replacingBundleAllowlist: false,
+                retryOnConnectionDrop: isIdempotentRead
             )
         } catch NetworkError.serverError(_, let message) {
             throw SpiderGatewayError.remote(message)
@@ -323,6 +330,71 @@ final class SpiderGatewayService {
             throw SpiderGatewayError.remote(message)
         }
         return object
+    }
+
+    /// 本机回环 keep-alive 复用或内置网关刚重启时偶发断连；只读请求自动恢复并重试一次。
+    private func postGatewayRequest<T: Encodable>(
+        path: String,
+        body: T,
+        connectionOverride: (baseURL: String, token: String)? = nil,
+        bundleURL: String?,
+        replacingBundleAllowlist: Bool,
+        retryOnConnectionDrop: Bool
+    ) async throws -> String {
+        func currentConnection() throws -> (baseURL: String, token: String) {
+            if let connectionOverride { return connectionOverride }
+            guard SpiderGatewaySettings.isConfigured else { throw SpiderGatewayError.notConfigured }
+            return SpiderGatewaySettings.connection
+        }
+
+        func sendOnce() async throws -> String {
+            let connection = try currentConnection()
+            let endpoint = connection.baseURL + path
+            let headers = connection.token.isEmpty
+                ? nil
+                : ["Authorization": "Bearer \(connection.token)"]
+            return try await network.postJSON(
+                to: endpoint,
+                body: body,
+                headers: headers,
+                maxRetries: 0
+            )
+        }
+
+        do {
+            return try await sendOnce()
+        } catch {
+            let canRetry = retryOnConnectionDrop || Self.isConnectionRefusedBeforeSend(error)
+            guard canRetry,
+                  !Task.isCancelled,
+                  Self.isTransientGatewayConnectionDrop(error) else {
+                throw error
+            }
+            if connectionOverride == nil {
+                #if os(iOS)
+                _ = try await MobileSpiderGateway.shared.rebindListenerIfRunning()
+                #else
+                try await prepareGatewayIfNeeded(
+                    bundleURL: bundleURL,
+                    replacingBundleAllowlist: replacingBundleAllowlist
+                )
+                #endif
+            }
+            return try await sendOnce()
+        }
+    }
+
+    private static func isConnectionRefusedBeforeSend(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCannotConnectToHost
+    }
+
+    private static func isTransientGatewayConnectionDrop(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        guard nsError.domain == NSURLErrorDomain else { return false }
+        return nsError.code == NSURLErrorNetworkConnectionLost
+            || nsError.code == NSURLErrorCannotConnectToHost
+            || nsError.code == NSURLErrorTimedOut
     }
 
     private func prepareGatewayIfNeeded(
@@ -339,6 +411,11 @@ final class SpiderGatewayService {
             // 开发或迁移场景仍可使用此前保存的外部 Gateway。
             guard !SpiderGatewaySettings.savedBaseURL.isEmpty else { throw error }
         }
+#elseif os(iOS)
+        _ = try await MobileSpiderGateway.shared.ensureStarted(
+            allowedBundleURL: bundleURL,
+            replacingAllowlist: replacingBundleAllowlist
+        )
 #endif
     }
 
@@ -353,9 +430,10 @@ final class SpiderGatewayService {
 
     private func parseVideos(_ object: [String: Any], sourceKey: String) -> [Movie.Video] {
         guard let values = object["list"] as? [[String: Any]] else { return [] }
+        let decoder = JSONDecoder()
         return values.compactMap { item in
             guard let data = try? JSONSerialization.data(withJSONObject: item),
-                  var video = try? JSONDecoder().decode(Movie.Video.self, from: data) else { return nil }
+                  var video = try? decoder.decode(Movie.Video.self, from: data) else { return nil }
             video.sourceKey = sourceKey
             return video
         }
@@ -405,6 +483,7 @@ private struct CatVodCatalogRequest: Encodable {
 
 enum SpiderGatewayError: LocalizedError {
     case notConfigured
+    case androidJarOnMobile
     case invalidGatewayURL
     case insecureGatewayURL
     case missingJar
@@ -418,6 +497,7 @@ enum SpiderGatewayError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notConfigured: return "请先在设置中配置 Spider Gateway"
+        case .androidJarOnMobile: return "该接口使用 Android 专用 JAR，手机内置引擎支持 CatVod .js / .js.md5 接口"
         case .invalidGatewayURL: return "Spider Gateway 地址必须是 HTTP 或 HTTPS URL"
         case .insecureGatewayURL: return "远程 Spider Gateway 必须使用 HTTPS；HTTP 仅允许本机回环地址"
         case .missingJar: return "该 Spider 源没有配置运行包地址"

@@ -1,4 +1,3 @@
-#if os(macOS)
 import XCTest
 @testable import TVBox
 
@@ -61,4 +60,3 @@ final class CloudDriveCredentialFileStoreTests: XCTestCase {
         }
     }
 }
-#endif

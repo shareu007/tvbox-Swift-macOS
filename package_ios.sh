@@ -10,12 +10,17 @@ ARCHIVE_PATH="${TVBOX_DERIVED_DATA_PATH}/Archives/TVBox-iOS.xcarchive"
 EXPORT_PATH="${TVBOX_DERIVED_DATA_PATH}/Packaging/iOS/exported"
 EXPORT_OPTIONS="Config/Local/ExportOptions.plist"
 OUTPUT_IPA="${TVBOX_DERIVED_DATA_PATH}/Packages/TVBox.ipa"
+MODE="signed"
+CHECK_ONLY=0
+PACKAGE_EXISTING=0
 
 usage() {
     cat <<'EOF'
-用法: ./package_ios.sh [--check]
+用法: ./package_ios.sh [--unsigned] [--check] [--package-existing]
 
   --check  只检查 Xcode、iOS 平台和签名配置，不清理或构建产物。
+  --unsigned  生成需要自行签名的 iPhone/iPad 预览 IPA，不使用开发者证书。
+  --package-existing  仅包装统一构建目录内现成的真机程序，须与 --unsigned 合用。
 EOF
 }
 
@@ -31,6 +36,18 @@ preflight() {
     require_command xcodegen
     require_command plutil
     require_command security
+
+    if (( PACKAGE_EXISTING == 1 )); then
+        require_command python3
+        require_command ditto
+        require_command xcrun
+        if [[ ! -f "${TVBOX_DERIVED_DATA_PATH}/Build/Products/Release-iphoneos/TVBox.app/TVBox" ]]; then
+            echo "❌ 统一构建目录中没有已编译的 iOS 真机程序。" >&2
+            return 1
+        fi
+        echo "✅ 已找到真机程序；包装时将重新检查架构、版本及包内容。"
+        return 0
+    fi
 
     local destinations
     destinations="$(
@@ -49,6 +66,14 @@ preflight() {
     if ! grep -q 'platform:iOS' <<<"$destinations"; then
         echo "❌ 当前 Xcode 没有可用的 iOS 构建目标。" >&2
         return 1
+    fi
+
+    if [[ "$MODE" == "unsigned" ]]; then
+        require_command python3
+        require_command ditto
+        require_command xcrun
+        echo "✅ iOS 未签名预览打包预检通过；不需要 Apple 开发者证书。"
+        return 0
     fi
 
     local build_settings
@@ -110,25 +135,83 @@ preflight() {
     echo "✅ iOS 打包预检通过（签名值未输出）。"
 }
 
-case "${1:-}" in
-    "") ;;
-    --check)
-        preflight
-        exit 0
-        ;;
-    -h|--help)
-        usage
-        exit 0
-        ;;
-    *)
-        usage >&2
-        exit 2
-        ;;
-esac
+for argument in "$@"; do
+    case "$argument" in
+        --unsigned) MODE="unsigned" ;;
+        --check) CHECK_ONLY=1 ;;
+        --package-existing) PACKAGE_EXISTING=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
 
-echo "生成最新 Xcode 工程..."
-xcodegen generate >/dev/null
+if (( PACKAGE_EXISTING == 1 )) && [[ "$MODE" != "unsigned" ]]; then
+    echo "❌ --package-existing 须与 --unsigned 合用。" >&2
+    exit 2
+fi
+
+if (( CHECK_ONLY == 1 )); then
+    preflight
+    exit 0
+fi
+
+package_unsigned() {
+    local built_app="${TVBOX_DERIVED_DATA_PATH}/Build/Products/Release-iphoneos/TVBox.app"
+    local stage="${TVBOX_DERIVED_DATA_PATH}/Packaging/iOS/unsigned"
+    local staged_app="${stage}/Payload/TVBox.app"
+
+    ./scripts/audit_public_tree.sh
+    if (( PACKAGE_EXISTING == 0 )); then
+        xcodebuild \
+        -project tvbox.xcodeproj \
+        -scheme "$SCHEME" \
+        -configuration "$CONFIGURATION" \
+        -destination "generic/platform=iOS" \
+        -derivedDataPath "$TVBOX_DERIVED_DATA_PATH" \
+        CODE_SIGNING_ALLOWED=NO \
+        CODE_SIGNING_REQUIRED=NO \
+        SUPPORTS_MACCATALYST=NO \
+        TVBOX_ICLOUD_ENABLED=NO \
+        TVBOX_INCLUDE_LOCAL_CONFIG=0 \
+        ARCHS=arm64 \
+        ONLY_ACTIVE_ARCH=NO \
+            build
+    fi
+
+    [[ -d "$built_app" ]] || { echo "❌ 未生成 iOS 真机应用。" >&2; return 1; }
+    rm -rf "$stage"
+    mkdir -p "${stage}/Payload" "${TVBOX_DERIVED_DATA_PATH}/Packages"
+    ditto "$built_app" "$staged_app"
+    # Only touch the generated staging copy. Signing tools will sign all nested
+    # frameworks with the user's own identity when this preview is installed.
+    find "$staged_app" -type d -name _CodeSignature -prune -exec rm -rf {} +
+    find "$staged_app" -type f -name embedded.mobileprovision -delete
+    xcrun strip -S "${staged_app}/TVBox"
+    python3 scripts/audit_ios_bundle.py "$staged_app"
+
+    local version build_number output pending
+    version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${staged_app}/Info.plist")"
+    build_number="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${staged_app}/Info.plist")"
+    output="${TVBOX_DERIVED_DATA_PATH}/Packages/TVBox-iOS-iPadOS-${version}-build${build_number}-unsigned.ipa"
+    pending="${output}.partial.zip"
+    rm -f "$pending"
+    (cd "$stage" && COPYFILE_DISABLE=1 /usr/bin/zip -qry "$pending" Payload)
+    /usr/bin/unzip -tq "$pending"
+    mv -f "$pending" "$output"
+    echo "✅ 未签名 IPA: $output"
+    echo "ℹ️  此包需要自行签名安装；夸克同步可用，CloudKit 同步关闭。"
+}
+
+if (( PACKAGE_EXISTING == 0 )); then
+    echo "生成最新 Xcode 工程..."
+    xcodegen generate >/dev/null
+fi
 preflight
+
+if [[ "$MODE" == "unsigned" ]]; then
+    package_unsigned
+    exit 0
+fi
 
 echo "清理上次的 iOS 打包产物..."
 rm -rf "$ARCHIVE_PATH" "$EXPORT_PATH"

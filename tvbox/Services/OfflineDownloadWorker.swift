@@ -3,7 +3,7 @@ import Foundation
 struct OfflineDownloadWorker {
     let client: OfflineHTTPClient
 
-    init(client: OfflineHTTPClient = OfflineHTTPClient()) { self.client = client }
+    init(client: OfflineHTTPClient = .shared) { self.client = client }
 
     func run(result: SpiderPlaybackResult, directory: URL,
              progress: @escaping (OfflineDownloadProgress) -> Void) async throws -> OfflineDownloadOutput {

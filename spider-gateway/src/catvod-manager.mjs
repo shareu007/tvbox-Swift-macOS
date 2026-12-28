@@ -82,6 +82,9 @@ class CatVodSession {
     if (this.closed) return Promise.reject(new GatewayError("CATVOD_EXITED", "CatVod is unavailable", 502));
     this.lastUsedAt = Date.now();
     const id = randomUUID();
+    const softTimeoutMs = this.options.timeoutMs >= 3_000
+      ? this.options.timeoutMs - 1_500
+      : Math.max(50, Math.floor(this.options.timeoutMs * 0.85));
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -89,7 +92,7 @@ class CatVodSession {
         this.close();
       }, this.options.timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      this.process.stdin.write(`${JSON.stringify({ id, ...payload })}\n`, (error) => {
+      this.process.stdin.write(`${JSON.stringify({ id, timeoutMs: softTimeoutMs, ...payload })}\n`, (error) => {
         if (!error) return;
         clearTimeout(timer);
         this.pending.delete(id);
@@ -108,8 +111,13 @@ class CatVodSession {
     if (!pending) return;
     clearTimeout(pending.timer);
     this.pending.delete(message.id);
+    this.lastUsedAt = Date.now();
     if (message.ok === true) pending.resolve(message.result ?? null);
-    else pending.reject(new GatewayError(message.code || "CATVOD_ERROR", message.message || "CatVod execution failed", 502));
+    else {
+      const code = message.code || "CATVOD_ERROR";
+      const status = code === "CATVOD_TIMEOUT" ? 504 : 502;
+      pending.reject(new GatewayError(code, message.message || "CatVod execution failed", status));
+    }
   }
 
   #fail(error) {
@@ -148,6 +156,7 @@ export class CatVodManager {
     this.closed = false;
     this.responseCaches = new WeakMap();
     this.responseCacheOptions = options.responseCacheOptions;
+    this.createProcess = options.createProcess;
     this.sweeper = setInterval(() => this.sweep(), Math.min(this.idleMs, 5_000));
     this.sweeper.unref();
   }
@@ -202,7 +211,10 @@ export class CatVodManager {
     }
     // Node 26 also gates network access. CatVod providers inherently need
     // outbound HTTP, while older supported Node releases do not expose this flag.
-    const child = spawn(process.execPath, [
+    const child = this.createProcess
+      ? this.createProcess({ bundlePath: artifact.path, runtimeDir, runnerPath,
+          maxLineBytes: this.maxLineBytes })
+      : spawn(process.execPath, [
       "--max-old-space-size=256",
       ...catVodPermissionArguments(),
       // The runner imports built-in source modules from the same bundled directory.

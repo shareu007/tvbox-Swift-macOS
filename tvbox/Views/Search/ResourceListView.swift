@@ -96,7 +96,7 @@ struct ResourceListView: View {
             ProgressView(value: Double(checkedCount), total: Double(max(1, group.resources.count)))
                 .tint(.orange)
                 .accessibilityLabel("资源检查进度")
-            Text("每个在线资源最多抽检三条线路的首集，支持 Spider 地址解析。网盘及网页解析来源仍需播放确认。")
+            Text("检查期间可直接打开详情播放。抽检仅覆盖部分线路；网盘及需解析的资源以实际播放为准。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -135,24 +135,12 @@ struct ResourceListView: View {
     @ViewBuilder
     private func resourceRow(_ video: Movie.Video, at date: Date) -> some View {
         let state = viewModel.states[video.resourceID]
-        if let info = state?.detail {
-            NavigationLink {
-                DetailView(video: video, initialInfo: info, initialInfoCheckedAt: state?.checkedAt,
-                           preferredPlaybackFlag: state?.isPlayable(at: date) == true ? info.playFlag : nil)
-            } label: {
-                ResourceRowView(video: video, sourceName: sourceName(video), state: state, date: date)
-            }.buttonStyle(.plain)
-        } else {
-            VStack(alignment: .leading, spacing: 8) {
-                ResourceRowView(video: video, sourceName: sourceName(video), state: state, date: date)
-                if state?.isComplete == true {
-                    NavigationLink("打开详情并重试") { DetailView(video: video) }
-                        .font(.callout)
-                        .frame(minHeight: 44)
-                        .padding(.horizontal, 14)
-                }
-            }
-        }
+        NavigationLink {
+            DetailView(video: video, initialInfo: state?.detail, initialInfoCheckedAt: state?.checkedAt,
+                       preferredPlaybackFlag: state?.isPlayable(at: date) == true ? state?.detail?.playFlag : nil)
+        } label: {
+            ResourceRowView(video: video, sourceName: sourceName(video), state: state, date: date)
+        }.buttonStyle(.plain)
     }
 
     private func sourceName(_ video: Movie.Video) -> String {
@@ -194,11 +182,10 @@ struct ResourceRowView: View {
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: state?.label(at: date))
             }
             Spacer(minLength: 0)
-            if state?.detail != nil {
-                Image(systemName: "chevron.right").foregroundStyle(.secondary).padding(.top, 8)
-            } else if let state, case .checking = state {
+            if let state, case .checking = state {
                 ProgressView().controlSize(.small).padding(.top, 8)
             }
+            Image(systemName: "chevron.right").foregroundStyle(.secondary).padding(.top, 8)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)

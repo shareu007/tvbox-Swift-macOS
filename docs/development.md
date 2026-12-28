@@ -21,6 +21,8 @@ open tvbox.xcodeproj
 
 所有编译、测试、归档、日志和打包产物统一放在仓库根目录的 `build/DerivedData`，不创建其他构建目录。
 
+iCloud 同步需要两个平台的签名和共享 CloudKit 容器，配置步骤见 [iCloud 同步](icloud-sync.md)。默认 ad-hoc 构建也可选用[夸克网盘同步](quark-sync.md)，无需 CloudKit 权限；两种方式均默认关闭。
+
 ```sh
 xcodebuild -project tvbox.xcodeproj -scheme tvbox-macOS \
   -configuration Debug -derivedDataPath build/DerivedData build
@@ -67,6 +69,17 @@ cp Config/Templates/ExportOptions.example.plist Config/Local/ExportOptions.plist
 ```
 
 没有导出配置时只生成 `.xcarchive`；有配置时同时导出 `TVBox.ipa`。归档位于 `build/DerivedData/Archives/`，导出包位于 `build/DerivedData/Packages/`。特定发布标签的 CI 未签名包以该标签下的工作流说明为准。
+
+只需要自行签名的预览 IPA 时，可跳过开发者证书与描述文件：
+
+```sh
+./package_ios.sh --unsigned --check
+./package_ios.sh --unsigned
+```
+
+未签名模式仍需要完整安装当前 Xcode 的 iOS 平台。它构建 iPhone/iPad 的 arm64 真机应用，使用空接口预设，关闭需要 Apple 授权的 CloudKit，保留夸克同步；检查包内容后生成 `build/DerivedData/Packages/TVBox-iOS-iPadOS-<版本>-build<构建号>-unsigned.ipa`。此包需要自行签名才能安装，不用于 App Store 提交。原有签名归档流程保持不变。
+
+若统一构建目录中已有准备交付的 `Release-iphoneos/TVBox.app`，可用 `./package_ios.sh --unsigned --package-existing` 仅包装现有程序。该模式不重新编译，仍会检查 iOS 真机架构、iPhone/iPad 支持、配置和敏感文件；使用者应先确认现有程序对应需要交付的源码。
 
 ## 配置与发布检查
 

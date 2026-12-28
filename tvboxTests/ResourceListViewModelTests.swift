@@ -3,6 +3,42 @@ import XCTest
 
 @MainActor
 final class ResourceListViewModelTests: XCTestCase {
+    func testWholeResourceCheckEndsWithinOneDeadlineIncludingQueuedResources() async {
+        let videos = (0..<10).map { Movie.Video(id: "slow-\($0)") }
+        var continuations: [CheckedContinuation<VodInfo?, Error>] = []
+        let model = ResourceListViewModel(resourceTimeout: 1, checkTimeout: 0.04, loadDetail: { _ in
+            try await withCheckedThrowingContinuation { continuations.append($0) }
+        })
+        let finished = expectation(description: "The entire resource check reached its deadline")
+        let task = Task { await model.check(videos, verifyPlayback: true); finished.fulfill() }
+        await fulfillment(of: [finished], timeout: 0.5)
+        XCTAssertFalse(model.isChecking)
+        XCTAssertEqual(model.completedCount, videos.count)
+        XCTAssertTrue(videos.allSatisfy { model.states[$0.resourceID]?.isComplete == true })
+        XCTAssertEqual(continuations.count, 3, "Queued requests must not start after the deadline")
+        continuations.forEach { $0.resume(returning: nil) }
+        await task.value
+    }
+
+    func testRefreshingCachedEpisodesKeepsThemOpenableWhenDetailRequestTimesOut() async {
+        let video = Movie.Video(id: "cached")
+        var refresh = false
+        var late: CheckedContinuation<VodInfo?, Error>?
+        let model = ResourceListViewModel(resourceTimeout: 0.03, loadDetail: { video in
+            if refresh {
+                return try await withCheckedThrowingContinuation { late = $0 }
+            }
+            return self.info(for: video)
+        })
+        await model.check([video])
+        refresh = true
+        await model.check([video], refresh: true, verifyPlayback: true)
+        XCTAssertNotNil(model.states[video.resourceID]?.detail)
+        XCTAssertTrue(model.states[video.resourceID]?.isComplete == true)
+        XCTAssertFalse(model.states[video.resourceID]?.isPlayable == true)
+        late?.resume(returning: nil)
+    }
+
     func testSlowProbePublishesEpisodesImmediatelyAndDoesNotBlockOtherResources() async {
         let probeStarted = expectation(description: "Slow probe started")
         let finished = expectation(description: "Checks finished within their budget")
@@ -138,9 +174,12 @@ final class ResourceListViewModelTests: XCTestCase {
         let task = Task { await model.check([video], verifyPlayback: true) }
         await fulfillment(of: [started], timeout: 2)
         model.cancelChecking()
+        XCTAssertNotNil(model.states[video.resourceID]?.detail, "Stopping a media probe must keep episodes available to open")
+        XCTAssertTrue(model.states[video.resourceID]?.isComplete == true)
         finish?.resume()
         await task.value
-        XCTAssertTrue(model.states.isEmpty)
+        XCTAssertNotNil(model.states[video.resourceID]?.detail)
+        XCTAssertFalse(model.states[video.resourceID]?.playback.isVerified == true)
         XCTAssertFalse(model.isChecking)
     }
 

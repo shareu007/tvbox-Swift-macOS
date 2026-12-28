@@ -36,4 +36,28 @@ final class SearchResultGroupTests: XCTestCase {
             XCTAssertEqual(SearchResultGroup.title(for: title), title)
         }
     }
+
+    func testStripsStackedQualitySuffixesConsistentlyAcrossRepeatedCalls() {
+        let cases = [
+            "《测试剧》 [4K] 全24集": "测试剧",
+            "测试剧 1080P 国语 中字": "测试剧",
+            "测试剧（更新至第 12 集）": "测试剧",
+            "  测试剧【蓝光】【完结】  ": "测试剧",
+            "《》": "《》"
+        ]
+        // 第二轮命中缓存，结果必须与首次计算一致。
+        for _ in 0..<2 {
+            for (name, expected) in cases {
+                XCTAssertEqual(SearchResultGroup.title(for: name), expected, name)
+            }
+        }
+    }
+
+    func testGroupsCaseAndWidthVariantsTogether() {
+        let videos = [
+            Movie.Video(id: "1", name: "Test Show", sourceKey: "a"),
+            Movie.Video(id: "2", name: "Ｔｅｓｔ ｓｈｏｗ", sourceKey: "b")
+        ]
+        XCTAssertEqual(SearchResultGroup.aggregate(videos).count, 1)
+    }
 }

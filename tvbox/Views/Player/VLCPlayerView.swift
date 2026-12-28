@@ -44,19 +44,12 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     private static let maxVolume = 200
     private static let drawableSizeChangeThreshold: CGFloat = 24
     private static let drawableRebindMinimumInterval: TimeInterval = 1.2
-    // 这些选项在播放器实例级别生效，优先约束 libvlc 的追时钟/丢帧行为。
-    private static let stablePlaybackOptions: [String] = [
-        "--no-drop-late-frames",
-        "--no-skip-frames",
-        "--clock-synchro=0",
-        "--clock-jitter=0"
-    ]
     private var _mediaPlayer: VLCMediaPlayer?
     var mediaPlayer: VLCMediaPlayer {
         if let existing = _mediaPlayer {
             return existing
         }
-        let player = VLCMediaPlayer(options: VLCPlayerController.stablePlaybackOptions)
+        let player = VLCMediaPlayer(options: VLCPlaybackTiming.instanceOptions)
         _mediaPlayer = player
         player.delegate = self
         player.drawable = persistentDrawableView
@@ -102,6 +95,13 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     private var currentMediaIsLive = false
     private var currentMediaDecodeMode: VideoDecodeMode = .auto
     private var currentMediaBufferMode: VLCBufferMode = .defaultMode
+    private static let externalSourceBaseID = 10_000
+    private var sourceSubtitles: [SourceSubtitle] = []
+    private var loadedSourceSubtitleIDs = Set<Int>()
+    private var failedSourceSubtitleIDs = Set<Int>()
+    private var retainedSubtitleFiles: [SourceSubtitleFile] = []
+    private var externalSubtitleTask: Task<Void, Never>?
+    private var externalSubtitleToken = UUID()
     private var onProgressChanged: ((Double, Double?) -> Void)?
     private var onPlaybackEnded: (() -> Void)?
     private var onPlaybackFailed: (() -> Void)?
@@ -159,6 +159,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         startPosition: Double,
         isLive: Bool,
         headers: [String: String] = [:],
+        sourceSubtitles: [SourceSubtitle] = [],
         onProgressChanged: ((Double, Double?) -> Void)?,
         onPlaybackEnded: (() -> Void)?,
         onPlaybackFailed: (() -> Void)?
@@ -169,8 +170,10 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             || currentMediaHeaders != headers
         if isNewMedia {
             resetPlaybackRecoveryState()
+            clearExternalSubtitles()
             subtitles.reset()
         }
+        setSourceSubtitles(sourceSubtitles)
         syncDecodeModeFromSettings()
         syncBufferModeFromSettings()
         
@@ -209,8 +212,6 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         let media = VLCMedia(url: url)
         
         let cacheConfig = Self.cacheConfig(isLive: isLive, bufferMode: bufferMode)
-        let enableFrameDrop = isLive ? bufferMode.enableFrameDrop : false
-        let enableSkipFrames = isLive && bufferMode.enableFrameDrop
         var mediaOptions: [String: Any] = [
             "network-caching": cacheConfig.network,
             "live-caching": cacheConfig.live,
@@ -226,11 +227,6 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             default: break
             }
         }
-        if !isLive {
-            mediaOptions["avcodec-hurry-up"] = 0
-            mediaOptions["clock-synchro"] = 0
-        }
-
         if let hwOption = decodeMode.vlcHardwareDecodeOption {
             mediaOptions["avcodec-hw"] = hwOption
         }
@@ -242,9 +238,9 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         }
         
         media.addOptions(mediaOptions)
-        // 对布尔型选项使用显式 no- 前缀，避免 0/1 在不同 libvlc 版本下解释不一致。
-        media.addOption(enableFrameDrop ? "drop-late-frames" : "no-drop-late-frames")
-        media.addOption(enableSkipFrames ? "skip-frames" : "no-skip-frames")
+        for option in VLCPlaybackTiming.mediaOptions(isLive: isLive, bufferMode: bufferMode) {
+            media.addOption(option)
+        }
         
         mediaPlayer.media = media
         mediaPlayer.play()
@@ -259,6 +255,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     }
     
     func stop() {
+        clearExternalSubtitles()
         subtitles.reset()
         stopProgressTimer()
         resetPlaybackRecoveryState()
@@ -284,24 +281,114 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         VLCMediaPlayerReleaser.release(player)
     }
     
+    func setSourceSubtitles(_ incoming: [SourceSubtitle]) {
+        let limited = Array(incoming.prefix(64))
+        guard limited != sourceSubtitles else { return }
+        sourceSubtitles = limited
+        loadedSourceSubtitleIDs.removeAll()
+        failedSourceSubtitleIDs.removeAll()
+        externalSubtitleTask?.cancel()
+        externalSubtitleTask = nil
+        refreshSubtitleTracks()
+    }
+
+    /// 手动导入本地 / iCloud 字幕文件并附加到 VLC 播放会话。
+    @discardableResult
+    func addLocalSubtitle(url: URL) -> Bool {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url),
+              !data.isEmpty,
+              data.count <= SourceSubtitleLoader.maximumBytes,
+              let file = try? SourceSubtitleFile(data: data, fileExtension: url.pathExtension) else {
+            subtitles.statusMessage = "无法读取该字幕文件或文件过大（上限 8 MB）"
+            return false
+        }
+        retainedSubtitleFiles.append(file)
+        subtitles.statusMessage = nil
+        mediaPlayer.addPlaybackSlave(file.url, type: .subtitle, enforce: true)
+        subtitles.selection = .automatic
+        refreshSubtitleTracks()
+        return true
+    }
+
+    private func clearExternalSubtitles() {
+        externalSubtitleToken = UUID()
+        externalSubtitleTask?.cancel()
+        externalSubtitleTask = nil
+        sourceSubtitles = []
+        loadedSourceSubtitleIDs = []
+        failedSourceSubtitleIDs = []
+        retainedSubtitleFiles = []
+    }
+
+    private var pendingSourceSubtitleTracks: [SubtitleTrack] {
+        sourceSubtitles.enumerated().compactMap { offset, subtitle in
+            let id = Self.externalSourceBaseID + offset
+            guard !loadedSourceSubtitleIDs.contains(id) else { return nil }
+            return SubtitleTrack(
+                id: id,
+                title: subtitle.title,
+                language: subtitle.language ?? ExternalSubtitleParser.inferredLanguage(from: subtitle.title)
+            )
+        }
+    }
+
     func selectSubtitle(_ selection: SubtitleSelection) {
         if case .track(let id) = selection, !subtitles.tracks.contains(where: { $0.id == id }) { return }
+        if case .track(let id) = selection {
+            failedSourceSubtitleIDs.remove(id)
+        }
         subtitles.selection = selection
+        subtitles.statusMessage = nil
         applySubtitleSelection()
     }
 
     private func applySubtitleSelection() {
         guard let player = _mediaPlayer else { return }
         let id = subtitles.desiredTrackID()
+        if let id, id >= Self.externalSourceBaseID {
+            loadRemoteSourceSubtitle(id: id)
+            return
+        }
         player.currentVideoSubTitleIndex = Int32(id ?? -1)
         subtitles.selectedTrackID = id
+    }
+
+    private func loadRemoteSourceSubtitle(id: Int) {
+        let index = id - Self.externalSourceBaseID
+        guard sourceSubtitles.indices.contains(index),
+              !loadedSourceSubtitleIDs.contains(id),
+              !failedSourceSubtitleIDs.contains(id) else { return }
+        let subtitle = sourceSubtitles[index]
+        externalSubtitleTask?.cancel()
+        let token = UUID()
+        externalSubtitleToken = token
+        subtitles.statusMessage = "正在加载外挂字幕…"
+        externalSubtitleTask = Task { [weak self] in
+            do {
+                let file = try await SourceSubtitleLoader().load(subtitle)
+                guard let self, !Task.isCancelled, self.externalSubtitleToken == token else { return }
+                self.retainedSubtitleFiles.append(file)
+                self.loadedSourceSubtitleIDs.insert(id)
+                self.subtitles.statusMessage = nil
+                self.mediaPlayer.addPlaybackSlave(file.url, type: .subtitle, enforce: true)
+                self.subtitles.selection = .automatic
+                self.refreshSubtitleTracks()
+            } catch {
+                guard let self, !Task.isCancelled, self.externalSubtitleToken == token else { return }
+                self.failedSourceSubtitleIDs.insert(id)
+                self.subtitles.statusMessage = "外挂字幕加载失败，可重新选择重试"
+            }
+        }
     }
 
     private func refreshSubtitleTracks() {
         guard let player = _mediaPlayer else { return }
         let names = player.videoSubTitlesNames as? [String] ?? []
         let indexes = (player.videoSubTitlesIndexes as? [NSNumber] ?? []).map(\.intValue)
-        let tracks = SubtitleTrack.vlcTracks(names: names, indexes: indexes)
+        let nativeTracks = SubtitleTrack.vlcTracks(names: names, indexes: indexes)
+        let tracks = nativeTracks + pendingSourceSubtitleTracks
         if subtitles.tracks != tracks {
             subtitles.tracks = tracks
             applySubtitleSelection()
@@ -882,16 +969,21 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
 struct VLCVodPlayerView: View {
     let urlString: String
     var headers: [String: String] = [:]
+    var sourceSubtitles: [SourceSubtitle] = []
     var startPosition: Double = 0
     var onProgressChanged: ((Double, Double?) -> Void)? = nil
     var onPlaybackEnded: (() -> Void)? = nil
     var onToggleFullScreen: (() -> Void)? = nil
+    var isFullScreen: Bool = false
     var canPlayNext: Bool = false
     var onPlayNext: (() -> Void)? = nil
     var sharedController: VLCPlayerController? = nil
     @StateObject private var ownedController = VLCPlayerController()
     @State private var isDraggingProgress = false
     @State private var draggingSeconds: Double = 0
+    @State private var videoZoomScale: CGFloat = 1.0
+    @State private var rateBeforeFastForward: Float?
+    @State private var showSubtitleImporter = false
     
     @State private var showControls = true
     @State private var controlsTimer: Timer?
@@ -911,6 +1003,13 @@ struct VLCVodPlayerView: View {
         ZStack {
             VLCDrawableView(controller: controller)
                 .background(Color.black)
+                #if os(iOS)
+                .scaleEffect(videoZoomScale)
+                #endif
+                .clipped()
+                #if os(iOS)
+                .ignoresSafeArea(edges: isFullScreen ? .all : [])
+                #endif
             #if !os(iOS)
                 .onTapGesture(count: 2) {
                     onToggleFullScreen?()
@@ -941,8 +1040,15 @@ struct VLCVodPlayerView: View {
             PlayerGestureLayer(
                 onSeek: { offset in controller.seek(by: offset) },
                 onTogglePlayPause: { togglePlaybackWithOSD() },
-                onToggleControls: { wakeUpControls() },
-                onZoomChanged: { _ in },
+                onToggleControls: { toggleControlsVisibility() },
+                onZoomChanged: { scale in
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        videoZoomScale = scale
+                    }
+                },
+                onFastForwardChanged: { active in
+                    setTemporaryFastForward(active)
+                },
                 currentTime: controller.currentTimeSeconds,
                 duration: controller.durationSeconds
             )
@@ -957,6 +1063,16 @@ struct VLCVodPlayerView: View {
                     .opacity(showControls ? 1.0 : 0.0)
                     .animation(.easeInOut(duration: 0.3), value: showControls)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            }
+            .allowsHitTesting(showControls)
+        }
+        .fileImporter(
+            isPresented: $showSubtitleImporter,
+            allowedContentTypes: ExternalSubtitleParser.supportedContentTypes
+        ) { result in
+            if case .success(let url) = result {
+                controller.addLocalSubtitle(url: url)
+                wakeUpControls()
             }
         }
         .overlay {
@@ -1003,6 +1119,9 @@ struct VLCVodPlayerView: View {
             startPlayback()
             wakeUpControls()
         }
+        .onChange(of: sourceSubtitles) { _, newValue in
+            controller.setSourceSubtitles(newValue)
+        }
         .onChange(of: controller.currentTimeSeconds) { _, newValue in
             if !isDraggingProgress {
                 draggingSeconds = newValue
@@ -1027,6 +1146,28 @@ struct VLCVodPlayerView: View {
         }
     }
     
+    private func toggleControlsVisibility() {
+        if showControls {
+            controlsTimer?.invalidate()
+            withAnimation(.easeOut(duration: 0.25)) {
+                showControls = false
+            }
+        } else {
+            wakeUpControls()
+        }
+    }
+
+    private func setTemporaryFastForward(_ active: Bool) {
+        if active {
+            guard rateBeforeFastForward == nil else { return }
+            rateBeforeFastForward = controller.playbackRate
+            controller.mediaPlayer.rate = 2.0
+        } else if let previous = rateBeforeFastForward {
+            rateBeforeFastForward = nil
+            controller.mediaPlayer.rate = previous
+        }
+    }
+
     private func wakeUpControls() {
         withAnimation { showControls = true }
         controlsTimer?.invalidate()
@@ -1072,6 +1213,7 @@ struct VLCVodPlayerView: View {
                 startPosition: targetStartPosition,
                 isLive: false,
                 headers: headers,
+                sourceSubtitles: sourceSubtitles,
                 onProgressChanged: onProgressChanged,
                 onPlaybackEnded: onPlaybackEnded,
                 onPlaybackFailed: nil
@@ -1218,17 +1360,19 @@ struct VLCVodPlayerView: View {
                 
                 Spacer()
                 
-                // 右：全屏
+                // 右：全屏 / 退出全屏
                 if let onToggleFullScreen {
                     Button {
                         wakeUpControls()
                         onToggleFullScreen()
                     } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 14, weight: .bold))
-                            .frame(minWidth: 36, minHeight: 36)
+                        Image(systemName: isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 16, weight: .bold))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(isFullScreen ? "退出全屏" : "全屏播放")
                 }
             }
             .padding(.horizontal, 12)
@@ -1402,10 +1546,17 @@ struct VLCVodPlayerView: View {
     }
     
     private var subtitleMenu: some View {
-        SubtitleMenu(state: controller.subtitles) { selection in
-            wakeUpControls()
-            controller.selectSubtitle(selection)
-        }
+        SubtitleMenu(
+            state: controller.subtitles,
+            onSelect: { selection in
+                wakeUpControls()
+                controller.selectSubtitle(selection)
+            },
+            onAddExternalSubtitle: {
+                wakeUpControls()
+                showSubtitleImporter = true
+            }
+        )
     }
 
     private var playbackRateMenu: some View {
@@ -2039,10 +2190,12 @@ final class VLCPlayerController: ObservableObject {
 struct VLCVodPlayerView: View {
     let urlString: String
     var headers: [String: String] = [:]
+    var sourceSubtitles: [SourceSubtitle] = []
     var startPosition: Double = 0
     var onProgressChanged: ((Double, Double?) -> Void)? = nil
     var onPlaybackEnded: (() -> Void)? = nil
     var onToggleFullScreen: (() -> Void)? = nil
+    var isFullScreen: Bool = false
     var canPlayNext: Bool = false
     var onPlayNext: (() -> Void)? = nil
     
@@ -2050,10 +2203,12 @@ struct VLCVodPlayerView: View {
         AVPlayerContentView(
             urlString: urlString,
             headers: headers,
+            sourceSubtitles: sourceSubtitles,
             startPosition: startPosition,
             onProgressChanged: onProgressChanged,
             onPlaybackEnded: onPlaybackEnded,
             onToggleFullScreen: onToggleFullScreen,
+            isFullScreen: isFullScreen,
             canPlayNext: canPlayNext,
             onPlayNext: onPlayNext
         )

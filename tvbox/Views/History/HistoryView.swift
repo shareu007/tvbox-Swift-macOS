@@ -43,12 +43,7 @@ struct HistoryView: View {
                             .buttonStyle(.plain)
                             .contextMenu {
                                 Button(role: .destructive) {
-                                    modelContext.delete(item)
-                                    do {
-                                        try modelContext.save()
-                                    } catch {
-                                        print("删除历史记录失败: \(error)")
-                                    }
+                                    CacheStore.shared.removeRecord(item, context: modelContext)
                                 } label: {
                                     Label("删除记录", systemImage: "trash")
                                 }
