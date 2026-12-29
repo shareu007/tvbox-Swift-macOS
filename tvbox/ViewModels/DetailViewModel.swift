@@ -222,7 +222,8 @@ class DetailViewModel: ObservableObject {
     
     /// 当前实时进度（不触发 UI 高频刷新）
     func currentPlaybackSeconds() -> Double {
-        max(realtimeProgressSeconds, resumeSeconds)
+        // 续播时已初始化实时进度，回退后历史起点不再是下限。
+        realtimeProgressSeconds
     }
     
     /// 仅在必要时同步快照到可观察状态

@@ -18,11 +18,14 @@ struct DetailView: View {
     @StateObject private var sharedMPVController = MPVPlayerController()
     @EnvironmentObject var appState: AppState
     @Environment(\.modelContext) private var modelContext
+    #if os(iOS)
+    @State private var fullScreen = PlayerFullScreenState.inline
+    @State private var loadedDetailKey: String?
+    private var showsInlinePlayer: Bool { fullScreen == .inline }
+    #else
     @State private var showFullScreen = false
-    /// VLC 全屏退出动画期间为 true，防止内联播放器与全屏播放器同时争抢 drawable
-    @State private var isFullScreenDismissing = false
-    #if os(macOS)
     @State private var pendingMacWindowFullScreen = false
+    private var showsInlinePlayer: Bool { !showFullScreen }
     #endif
     @State private var lastPersistedProgress: Double = 0
     @State private var isCollected = false
@@ -33,7 +36,7 @@ struct DetailView: View {
             #if os(iOS)
             GeometryReader { geometry in
                 let isLandscape = geometry.size.width > geometry.size.height
-                if isLandscape, !showFullScreen, !isFullScreenDismissing, viewModel.isPlaying, let url = viewModel.playUrl {
+                if isLandscape, showsInlinePlayer, viewModel.isPlaying, let url = viewModel.playUrl {
                     // iOS 横屏播放布局：左侧视频固定适配可视高度（确保底部控制栏和全屏键始终可见可点），右侧浏览信息与选集。
                     HStack(spacing: 0) {
                         ZStack {
@@ -78,21 +81,37 @@ struct DetailView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .task(id: "\(video.sourceKey)-\(video.id)") {
+        .task(id: detailKey) {
+            #if os(iOS)
+            // 全屏关闭后 SwiftUI 可能重新启动 task，不能用历史记录覆盖当前播放进度。
+            guard loadedDetailKey != detailKey else { return }
+            #endif
             let freshInfo = initialInfoCheckedAt.map { Date().timeIntervalSince($0) < 60 } == true
                 ? initialInfo : nil
             await viewModel.loadDetail(video: video, initialInfo: freshInfo)
+            #if os(iOS)
+            guard !Task.isCancelled else { return }
+            if viewModel.vodInfo != nil { loadedDetailKey = detailKey }
+            #endif
             restorePlaybackFromHistory()
             refreshCollectState()
         }
         .onDisappear {
+            #if os(iOS)
+            // 全屏覆盖详情页时仍在使用同一组播放器，只有真正离开才停播。
+            guard showsInlinePlayer else { return }
+            #endif
             viewModel.commitPlaybackProgressSnapshot()
             persistHistoryIfNeeded(force: true)
+            #if os(iOS)
+            // 切换标签也会触发 onDisappear。暂停并保留页面拥有的会话，页面释放时随之释放。
+            sharedSystemController.pauseForInactivity()
+            sharedVLCController.suspendForNavigation()
+            #else
             showFullScreen = false
             sharedSystemController.stopIfNotInPictureInPicture()
             sharedVLCController.stop()
             sharedMPVController.stop()
-            #if os(macOS)
             pendingMacWindowFullScreen = false
             appState.exitPlayerFullScreen()
             #endif
@@ -133,9 +152,7 @@ struct DetailView: View {
         }
         #endif
         #if os(iOS)
-        .fullScreenCover(isPresented: $showFullScreen, onDismiss: {
-            isFullScreenDismissing = false
-        }) {
+        .playerFullScreenCover($fullScreen) {
             if let url = viewModel.playUrl {
                 FullScreenPlayerView(
                     urlString: url,
@@ -149,17 +166,27 @@ struct DetailView: View {
                     systemController: sharedSystemController,
                     vlcController: sharedVLCController,
                     mpvController: sharedMPVController,
-                    onCloseRequested: {
-                        isFullScreenDismissing = true
-                        showFullScreen = false
-                    }
+                    onCloseRequested: { fullScreen.isPresented = false }
                 )
+            } else {
+                // 切集解析时 URL 暂时为空。保留退出入口，解析失败时回到详情页显示错误。
+                VStack(spacing: 20) {
+                    ProgressView("正在解析播放地址…")
+                    Button("退出全屏") { fullScreen.isPresented = false }
+                        .frame(minHeight: 44)
+                }
+                .environment(\.colorScheme, .dark)
+                .onChange(of: viewModel.isPlaying, initial: true) { _, playing in
+                    if !playing { fullScreen.isPresented = false }
+                }
             }
         }
         #endif
     }
     
     // MARK: - 播放器与详情主体布局
+
+    private var detailKey: String { "\(video.sourceKey)-\(video.id)" }
 
     private func inlinePlayerView(url: String) -> some View {
         PlayerView(
@@ -191,7 +218,7 @@ struct DetailView: View {
                         ProgressView("正在读取剧集…").padding()
                     }
                     // 播放器区域
-                    if !showFullScreen, !isFullScreenDismissing, viewModel.isPlaying, let url = viewModel.playUrl {
+                    if showsInlinePlayer, viewModel.isPlaying, let url = viewModel.playUrl {
                         inlinePlayerView(url: url)
                             .aspectRatio(16/9, contentMode: .fit)
                             .frame(maxWidth: .infinity, maxHeight: maxInlinePlayerHeight)
@@ -496,7 +523,8 @@ struct DetailView: View {
     
     private func openFullScreenPlayer() {
         #if os(iOS)
-        showFullScreen = true
+        guard viewModel.isPlaying, viewModel.playUrl != nil else { return }
+        fullScreen.isPresented = true
         #else
         guard viewModel.playUrl != nil else { return }
         appState.enterPlayerFullScreen()
@@ -552,9 +580,6 @@ struct FullScreenPlayerView: View {
     var mpvController: MPVPlayerController? = nil
     var onCloseRequested: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
-    #if os(iOS)
-    @State private var rotatedToLandscapeOnEnter = false
-    #endif
     
     var body: some View {
         ZStack {
@@ -578,50 +603,109 @@ struct FullScreenPlayerView: View {
                 mpvController: mpvController
             )
         }
-        #if os(iOS)
-        .statusBarHidden(true)
-        .persistentSystemOverlays(.hidden)
-        .onAppear {
-            enterLandscapeIfPortraitPhone()
-        }
-        .onDisappear {
-            restorePortraitIfAutoRotated()
-        }
-        #endif
     }
 
     private func closeFullScreen() {
-        #if os(iOS)
-        restorePortraitIfAutoRotated()
-        #endif
         if let onCloseRequested {
             onCloseRequested()
         } else {
             dismiss()
         }
     }
-
-    #if os(iOS)
-    private func enterLandscapeIfPortraitPhone() {
-        guard UIDevice.current.userInterfaceIdiom == .phone,
-              let windowScene = activeWindowScene(),
-              windowScene.interfaceOrientation.isPortrait else { return }
-        rotatedToLandscapeOnEnter = true
-        windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight))
-    }
-
-    private func restorePortraitIfAutoRotated() {
-        guard rotatedToLandscapeOnEnter,
-              UIDevice.current.userInterfaceIdiom == .phone,
-              let windowScene = activeWindowScene() else { return }
-        rotatedToLandscapeOnEnter = false
-        windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
-    }
-
-    private func activeWindowScene() -> UIWindowScene? {
-        UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .first { $0.activationState == .foregroundActive }
-    }
-    #endif
 }
+
+#if os(iOS)
+/// 全屏会话由发起页持有，独立于具体剧集和视频输出视图的生命周期。
+enum PlayerFullScreenState {
+    case inline, presenting, presented, dismissing
+
+    var isPresented: Bool {
+        get { self == .presenting || self == .presented }
+        set {
+            if newValue, self == .inline {
+                self = .presenting
+            } else if !newValue, isPresented {
+                self = .dismissing
+            }
+        }
+    }
+
+    mutating func didAppear(isPortraitPhone: Bool) -> Bool {
+        guard self == .presenting else { return false }
+        self = .presented
+        return isPortraitPhone
+    }
+
+    mutating func didDismiss() {
+        self = .inline
+    }
+}
+
+extension View {
+    func playerFullScreenCover<Playback: View>(
+        _ state: Binding<PlayerFullScreenState>,
+        @ViewBuilder content: @escaping () -> Playback
+    ) -> some View {
+        modifier(PlayerFullScreenCover(state: state, playback: content))
+    }
+}
+
+private struct PlayerFullScreenCover<Playback: View>: ViewModifier {
+    @Binding var state: PlayerFullScreenState
+    let playback: () -> Playback
+    @State private var rotatedScene: UIWindowScene?
+
+    func body(content: Content) -> some View {
+        content.fullScreenCover(isPresented: $state.isPresented, onDismiss: didDismiss) {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                playback()
+            }
+            .statusBarHidden(true)
+            .persistentSystemOverlays(.hidden)
+            .background(PlayerPresentationObserver(onPresented: didPresent))
+        }
+    }
+
+    private func didPresent(in scene: UIWindowScene) {
+        let portraitPhone = scene.traitCollection.userInterfaceIdiom == .phone && scene.interfaceOrientation.isPortrait
+        guard state.didAppear(isPortraitPhone: portraitPhone) else { return }
+        rotatedScene = scene
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight))
+    }
+
+    private func didDismiss() {
+        // 等系统完成关闭动画后再恢复方向和内联画面，不在播放器消失时反向旋转。
+        if let scene = rotatedScene, scene.interfaceOrientation.isLandscape {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
+        }
+        rotatedScene = nil
+        state.didDismiss()
+    }
+}
+
+/// 从全屏容器取得所属窗口，并等呈现动画结束后才请求旋转。
+private struct PlayerPresentationObserver: UIViewControllerRepresentable {
+    let onPresented: (UIWindowScene) -> Void
+
+    func makeUIViewController(context: Context) -> Observer {
+        let controller = Observer()
+        controller.view.isUserInteractionEnabled = false
+        controller.onPresented = onPresented
+        return controller
+    }
+
+    func updateUIViewController(_ controller: Observer, context: Context) {
+        controller.onPresented = onPresented
+    }
+
+    final class Observer: UIViewController {
+        var onPresented: ((UIWindowScene) -> Void)?
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            if let scene = view.window?.windowScene { onPresented?(scene) }
+        }
+    }
+}
+#endif

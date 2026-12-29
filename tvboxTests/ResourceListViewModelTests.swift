@@ -323,6 +323,21 @@ final class ResourceListViewModelTests: XCTestCase {
         XCTAssertNil(model.states[video.resourceID]?.detail)
     }
 
+    func testRewindCanMoveBeforeSavedResumePosition() {
+        let detail = DetailViewModel()
+        detail.updatePlaybackProgress(seconds: 150)
+        detail.commitPlaybackProgressSnapshot()
+        XCTAssertEqual(detail.currentPlaybackSeconds(), 150)
+        detail.updatePlaybackProgress(seconds: 40)
+        XCTAssertEqual(detail.currentPlaybackSeconds(), 40)
+        detail.updatePlaybackProgress(seconds: .nan)
+        XCTAssertEqual(detail.currentPlaybackSeconds(), 40)
+        detail.commitPlaybackProgressSnapshot()
+        XCTAssertEqual(detail.resumeSeconds, 40)
+        detail.updatePlaybackProgress(seconds: 0)
+        XCTAssertEqual(detail.currentPlaybackSeconds(), 0)
+    }
+
     func testDetailUsesCheckedEpisodesWithoutRequestingAnotherSource() async {
         let video = Movie.Video(id: "1", sourceKey: "test-only-source")
         let detail = DetailViewModel()

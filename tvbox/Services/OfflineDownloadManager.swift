@@ -22,6 +22,18 @@ final class OfflineDownloadManager: ObservableObject {
     private var samples: [UUID: (Date, Int64)] = [:]
     private var lastSave = Date.distantPast
 
+    #if os(iOS)
+    // 离线进度只属于本次运行中的这份下载，不能覆盖同一影片的在线历史。
+    private var playbackPositions: [UUID: Double] = [:]
+
+    func playbackPosition(for id: UUID) -> Double { playbackPositions[id] ?? 0 }
+
+    func rememberPosition(_ seconds: Double, for id: UUID) {
+        guard seconds.isFinite, seconds >= 0 else { return }
+        playbackPositions[id] = seconds > 0 ? seconds : nil
+    }
+    #endif
+
     init(store: OfflineDownloadStore, maximumConcurrent: Int = 2,
          resolve: @escaping Resolver = OfflineDownloadManager.resolveSource,
          run: @escaping Runner = { result, directory, progress in
@@ -97,6 +109,9 @@ final class OfflineDownloadManager: ObservableObject {
         let next = downloads.filter { $0.id != id }
         try store.save(next)
         downloads = next
+        #if os(iOS)
+        playbackPositions[id] = nil
+        #endif
         speeds[id] = nil
     }
 
