@@ -312,6 +312,48 @@ final class OfflineDownloadTests: XCTestCase {
     }
 
     #if os(macOS)
+    #if canImport(VLCKitSPM)
+    @MainActor
+    func testMacVLCReusesSharedPlayerWhenSwitchingViewsAndCanRewind() async throws {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "subtitles", withExtension: "mp4"))
+        let controller = VLCPlayerController()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 360),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+            controller.stop()
+        }
+        func mount(fullScreen: Bool) {
+            window.contentView = NSHostingView(rootView: VLCVodPlayerView(
+                urlString: url.absoluteString, startPosition: 6, isFullScreen: fullScreen,
+                sharedController: controller))
+        }
+        mount(fullScreen: false)
+        window.orderFront(nil)
+        let deadline = Date().addingTimeInterval(5)
+        while controller.currentTimeSeconds < 5.5 && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertGreaterThanOrEqual(controller.currentTimeSeconds, 5.5)
+        let original = ObjectIdentifier(controller.mediaPlayer)
+        mount(fullScreen: true)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(ObjectIdentifier(controller.mediaPlayer), original)
+        controller.seek(to: .nan)
+        controller.seek(to: 1)
+        let rewindDeadline = Date().addingTimeInterval(4)
+        while !(0.5...4).contains(controller.currentTimeSeconds) && Date() < rewindDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue((0.5...4).contains(controller.currentTimeSeconds))
+        mount(fullScreen: false)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(ObjectIdentifier(controller.mediaPlayer), original)
+        XCTAssertLessThan(controller.currentTimeSeconds, 5)
+    }
+    #endif
+
     @MainActor
     func testSystemLocalPlaybackStaysSynchronizedAfterTransportAndViewChanges() async throws {
         guard let path = ProcessInfo.processInfo.environment["TVBOX_AVSYNC_MEDIA_PATH"] else {

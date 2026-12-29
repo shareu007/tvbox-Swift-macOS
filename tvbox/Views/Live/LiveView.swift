@@ -23,6 +23,9 @@ struct LiveView: View {
     #if os(iOS)
     /// iOS 全屏频道覆盖层是否显示。
     @State private var showChannelOverlay = false
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.playbackTabActive) private var tabActive
+    @State private var reconnectOnForeground = false
     #endif
     /// 当前窗口是否处于全屏。
     @State private var isWindowFullScreen = false
@@ -130,6 +133,19 @@ struct LiveView: View {
             .navigationBarHidden(true)
             .toolbar(.hidden, for: .navigationBar)
             .toolbar(.visible, for: .tabBar)
+            #endif
+            #if os(iOS)
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background {
+                    reconnectOnForeground = tabActive
+                    avPlayer?.pause()
+                } else if phase == .active, reconnectOnForeground {
+                    reconnectOnForeground = false
+                    guard tabActive, selectedEngine == .system else { return }
+                    if let avPlayer { avPlayer.play() }
+                    else if let url = viewModel.currentChannel?.currentUrl { playChannel(url: url) }
+                }
+            }
             #endif
             .onAppear {
                 // 首次进入时加载频道并展示频道信息卡。
@@ -653,6 +669,9 @@ struct LiveView: View {
     // MARK: - 播放
     
     private func playChannel(url: String?) {
+        #if os(iOS)
+        guard scenePhase != .background, tabActive else { return }
+        #endif
         guard let urlStr = url, let url = URL(string: urlStr) else {
             handlePlaybackFailure(trigger: "invalid_url")
             return
@@ -741,6 +760,9 @@ struct LiveView: View {
     }
     
     private func handlePlaybackFailure(trigger: String) {
+        #if os(iOS)
+        guard scenePhase != .background, tabActive else { return }
+        #endif
         guard let channel = viewModel.currentChannel else { return }
         guard channel.sourceNum > 1 else { return }
         

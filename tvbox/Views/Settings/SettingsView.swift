@@ -172,9 +172,15 @@ struct SettingsView: View {
                                 Text("画中画")
                                     .font(.system(size: 15, weight: .medium))
                                     .foregroundColor(.primary)
+                                #if os(iOS)
+                                Text("切到后台时自动暂停。手动开启画中画后可继续播放。")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                #else
                                 Text("系统播放器支持画中画浮窗与切后台自动小窗")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
+                                #endif
                             }
                             Spacer(minLength: 12)
                             Toggle("画中画", isOn: Binding(

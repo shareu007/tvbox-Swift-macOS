@@ -70,7 +70,8 @@ final class SystemPictureInPictureController: NSObject, ObservableObject, AVPict
         }
         controller.delegate = self
         #if os(iOS)
-        controller.canStartPictureInPictureAutomaticallyFromInline = Self.isEnabledInSettings
+        // 只有用户主动点画中画才允许离开应用后继续播放。
+        controller.canStartPictureInPictureAutomaticallyFromInline = false
         #endif
         attachedLayer = layer
         pipController = controller
@@ -100,9 +101,6 @@ final class SystemPictureInPictureController: NSObject, ObservableObject, AVPict
     }
 
     func setEnabled(_ enabled: Bool) {
-        #if os(iOS)
-        pipController?.canStartPictureInPictureAutomaticallyFromInline = enabled
-        #endif
         if !enabled, let controller = pipController, controller.isPictureInPictureActive {
             controller.stopPictureInPicture()
         }

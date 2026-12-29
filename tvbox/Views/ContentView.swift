@@ -3,6 +3,19 @@ import SwiftUI
 import AppKit
 #endif
 
+#if os(iOS)
+private enum PlaybackTabActiveKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var playbackTabActive: Bool {
+        get { self[PlaybackTabActiveKey.self] }
+        set { self[PlaybackTabActiveKey.self] = newValue }
+    }
+}
+#endif
+
 /// 根视图 - 对应 Android 版 HomeActivity 的 TabView 导航
 struct ContentView: View {
     /// 首次配置页点击“最近使用”时，当前要写入的输入框目标。
@@ -77,6 +90,7 @@ struct ContentView: View {
                 .tabItem {
                     Label("首页", systemImage: "house.fill")
                 }
+                .environment(\.playbackTabActive, selectedTab == 0)
                 .tag(0)
             
             configurationContent {
@@ -85,18 +99,21 @@ struct ContentView: View {
                 .tabItem {
                     Label("直播", systemImage: "tv.fill")
                 }
+                .environment(\.playbackTabActive, selectedTab == 1)
                 .tag(1)
             
             configurationContent { SearchView() }
                 .tabItem {
                     Label("搜索", systemImage: "magnifyingglass")
                 }
+                .environment(\.playbackTabActive, selectedTab == 2)
                 .tag(2)
             
             ProfileView()
                 .tabItem {
                     Label("个人中心", systemImage: "person.fill")
                 }
+                .environment(\.playbackTabActive, selectedTab == 3)
                 .tag(3)
         }
         .tint(.orange)

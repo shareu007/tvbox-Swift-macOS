@@ -265,6 +265,7 @@ private struct PlayerGestureTouchSurface: UIViewRepresentable {
 /// - 双指捏合：画面缩放（1.0x ~ 3.0x）
 struct PlayerGestureLayer: View {
     // MARK: - Callbacks
+    /// 提交指示器显示的绝对时间，避免松手时叠加播放期间流逝的时间。
     let onSeek: (Double) -> Void
     let onTogglePlayPause: () -> Void
     let onToggleControls: () -> Void
@@ -496,9 +497,9 @@ struct PlayerGestureLayer: View {
                     offset: offset,
                     duration: duration
                 )
-                onSeek(target - currentTime)
+                onSeek(target)
             } else {
-                onSeek(offset)
+                onSeek(max(0, dragStartTime + offset))
             }
         }
 

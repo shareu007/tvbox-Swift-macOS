@@ -93,7 +93,11 @@ struct DownloadsView: View {
             case .completed:
                 if let url = manager.localURL(for: item) {
                     NavigationLink {
+                        #if os(iOS)
+                        OfflinePlaybackView(manager: manager, downloadID: item.id, url: url, title: "\(item.title) · \(item.episodeName)")
+                        #else
                         OfflinePlaybackView(url: url, title: "\(item.title) · \(item.episodeName)")
+                        #endif
                     } label: { Label("播放", systemImage: "play.fill") }
                     .buttonStyle(.borderedProminent).tint(.orange)
                 } else {
@@ -119,20 +123,26 @@ struct DownloadsView: View {
 }
 
 private struct OfflinePlaybackView: View {
+    #if os(iOS)
+    let manager: OfflineDownloadManager
+    let downloadID: UUID
+    #endif
     let url: URL
     let title: String
     @StateObject private var system = SystemPlayerSessionController()
     @StateObject private var vlc = VLCPlayerController()
     @StateObject private var mpv = MPVPlayerController()
     #if os(iOS)
-    @State private var fullScreen = false
+    @State private var fullScreen = PlayerFullScreenState.inline
     #endif
 
     var body: some View {
         Group {
             #if os(iOS)
-            if fullScreen { Color.black }
-            else { player }
+            ZStack {
+                if fullScreen != .inline { Color.black }
+                else { player }
+            }
             #else
             player
             #endif
@@ -142,28 +152,42 @@ private struct OfflinePlaybackView: View {
             .navigationTitle(title)
             .onDisappear {
                 #if os(iOS)
-                guard !fullScreen else { return }
-                #endif
+                guard fullScreen == .inline else { return }
+                system.pauseForInactivity()
+                vlc.suspendForNavigation()
+                #else
                 system.stopIfNotInPictureInPicture(); vlc.stop(); mpv.stop()
+                #endif
             }
             #if os(iOS)
-            .fullScreenCover(isPresented: $fullScreen) {
-                FullScreenPlayerView(urlString: url.absoluteString, systemController: system,
-                                     vlcController: vlc, mpvController: mpv)
+            .playerFullScreenCover($fullScreen) {
+                playback(isFullScreen: true)
             }
             #endif
     }
 
+    #if os(iOS)
+    private func playback(isFullScreen: Bool) -> some View {
+        PlayerView(urlString: url.absoluteString, startPosition: manager.playbackPosition(for: downloadID),
+                   onProgressChanged: { seconds, _ in manager.rememberPosition(seconds, for: downloadID) },
+                   onPlaybackEnded: { manager.rememberPosition(0, for: downloadID) },
+                   onToggleFullScreen: { fullScreen.isPresented = !isFullScreen },
+                   isFullScreen: isFullScreen, systemController: system, vlcController: vlc, mpvController: mpv)
+    }
+    #endif
+
     private var player: some View {
+        #if os(iOS)
+        playback(isFullScreen: false)
+        #else
         PlayerView(urlString: url.absoluteString, onToggleFullScreen: toggleFullScreen,
                    systemController: system, vlcController: vlc, mpvController: mpv)
-    }
-
-    private func toggleFullScreen() {
-        #if os(macOS)
-        (NSApp.keyWindow ?? NSApp.mainWindow)?.toggleFullScreen(nil)
-        #else
-        fullScreen = true
         #endif
     }
+
+    #if os(macOS)
+    private func toggleFullScreen() {
+        (NSApp.keyWindow ?? NSApp.mainWindow)?.toggleFullScreen(nil)
+    }
+    #endif
 }

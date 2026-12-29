@@ -132,11 +132,226 @@ private final class AVPlayerLayerNSView: NSView {
 }
 #endif
 
+#if os(iOS)
+/// 跳转后可能先读到目标时间，再收到旧的解码时间。正常采样继续通过，
+/// 短暂的异常读数不进入进度条和观看记录。新的手动跳转会重建此窗口。
+struct SeekProgressWindow {
+    private(set) var lastSeconds: Double
+    private var lastAdvance: TimeInterval
+    private let deadline: TimeInterval
+
+    init(seconds: Double, now: TimeInterval) {
+        lastSeconds = seconds
+        lastAdvance = now
+        deadline = now + 3
+    }
+
+    func expired(at now: TimeInterval) -> Bool { now >= deadline }
+
+    mutating func heldTime(for sample: Double, now: TimeInterval) -> Double? {
+        guard !expired(at: now) else { return nil }
+        // 最高 2 倍速，额外允许播放器的时间采样间隔和调度误差。
+        let maxAdvance = max(0, now - lastAdvance) * 2 + 1
+        guard sample.isFinite, sample >= lastSeconds, sample - lastSeconds <= maxAdvance else {
+            return lastSeconds
+        }
+        if sample > lastSeconds {
+            lastSeconds = sample
+            lastAdvance = now
+        }
+        return nil
+    }
+}
+
+/// 相对跳转以尚未完成的目标为基准。只有最新一次请求可以提交实际时间。
+@MainActor
+final class SystemPlayerSeeker {
+    private struct Request {
+        let id = UUID()
+        let seconds: Double
+        let completion: () -> Void
+    }
+
+    private weak var owner: AVPlayer?
+    private weak var item: AVPlayerItem?
+    private var latest: Request?
+    private var activeID: UUID?
+    private var timeout: Task<Void, Never>?
+    private var settling: SeekProgressWindow?
+
+    func displayedTarget(for player: AVPlayer, sample: Double) -> Double? {
+        guard owner === player, let item, item === player.currentItem else { return nil }
+        if let latest { return latest.seconds }
+        let now = ProcessInfo.processInfo.systemUptime
+        if settling?.expired(at: now) == true { settling = nil }
+        return settling?.heldTime(for: sample, now: now)
+    }
+
+    func pendingTarget(for player: AVPlayer) -> Double? {
+        guard owner === player, let item, item === player.currentItem else { return nil }
+        return latest?.seconds
+    }
+
+    func seek(_ player: AVPlayer, by offset: Double, completion: @escaping () -> Void) {
+        let current = player.currentTime().seconds
+        let base = displayedTarget(for: player, sample: current) ?? current
+        seek(player, to: base + offset, completion: completion)
+    }
+
+    func seek(_ player: AVPlayer, to seconds: Double, completion: @escaping () -> Void) {
+        guard seconds.isFinite, let item = player.currentItem, item.status != .failed else { return }
+        let duration = item.duration.seconds
+        let target = min(max(seconds, 0), duration.isFinite && duration > 0 ? duration : Double.infinity)
+        if owner !== player || self.item !== item {
+            activeID = nil
+            owner = player
+            self.item = item
+        }
+        latest = Request(seconds: target, completion: completion)
+        settling = nil
+        if let activeID {
+            // 正在定位时只保留最后一次操作。旧请求若迟迟不返回，主动发出新目标。
+            scheduleTimeout(for: activeID, after: .milliseconds(300))
+        } else {
+            issueLatest(on: player)
+        }
+    }
+
+    private func issueLatest(on player: AVPlayer) {
+        guard let latest else { return }
+        let id = latest.id
+        activeID = id
+        scheduleTimeout(for: id, after: .seconds(3))
+        let time = CMTime(seconds: latest.seconds, preferredTimescale: 600)
+        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            Task { @MainActor in
+                self?.finish(id, finished: finished)
+            }
+        }
+    }
+
+    private func scheduleTimeout(for id: UUID, after delay: Duration) {
+        timeout?.cancel()
+        timeout = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.finish(id, finished: false)
+        }
+    }
+
+    private func finish(_ id: UUID, finished: Bool) {
+        guard activeID == id, let latest else { return }
+        timeout?.cancel()
+        timeout = nil
+        activeID = nil
+        guard let owner, let item, owner.currentItem === item else {
+            self.latest = nil
+            return
+        }
+        if latest.id != id {
+            issueLatest(on: owner)
+            return
+        }
+        self.latest = nil
+        if finished {
+            settling = SeekProgressWindow(seconds: latest.seconds, now: ProcessInfo.processInfo.systemUptime)
+        }
+        // 中断或超时也要回读真实位置，不能把预览值存为历史进度。
+        latest.completion()
+    }
+}
+
+/// 拖动期间只有手指更新预览，松手后只提交一次绝对时间。
+struct PlayerProgressBar: View {
+    let current: Double
+    let duration: Double
+    @Binding var editing: Bool
+    let wakeUpControls: () -> Void
+    let seek: (Double) -> Void
+    @GestureState private var preview: Double?
+    private static let thumbRadius: CGFloat = 8
+
+    static func target(at x: CGFloat, width: CGFloat, duration: Double) -> Double? {
+        let span = width - 2 * thumbRadius
+        guard duration.isFinite, duration > 0, span.isFinite, span > 0, x.isFinite else { return nil }
+        let fraction = min(max((x - thumbRadius) / span, 0), 1)
+        return Double(fraction) * duration
+    }
+
+    var body: some View {
+        let valid = duration.isFinite && duration > 0
+        let upper = valid ? duration : 1
+        let sampled = current.isFinite ? max(0, current) : 0
+        let displayed = valid ? min(preview ?? sampled, duration) : sampled
+        HStack(spacing: 8) {
+            Text(displayed.durationString)
+                .frame(minWidth: upper >= 3600 ? 52 : 32, alignment: .trailing)
+            GeometryReader { proxy in
+                let width = proxy.size.width
+                let radius = Self.thumbRadius
+                let offset = valid ? max(0, width - 2 * radius) * CGFloat(displayed / upper) : 0
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.white.opacity(0.3)).frame(height: 4)
+                    Capsule().fill(.white).frame(width: radius + offset, height: 4)
+                    Circle().fill(.white).frame(width: 2 * radius, height: 2 * radius)
+                        .offset(x: offset)
+                }
+                .frame(width: width, height: proxy.size.height)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                        .updating($preview) { value, state, _ in
+                            state = Self.target(at: value.location.x, width: width, duration: duration)
+                        }
+                        .onEnded { value in
+                            // 直接使用松手坐标，避免第二次操作读到上次拖动的预览值。
+                            if let seconds = Self.target(at: value.location.x, width: width, duration: duration) {
+                                seek(seconds)
+                            }
+                            wakeUpControls()
+                        }
+                )
+            }
+            .frame(height: 32)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("播放进度")
+            .accessibilityValue(displayed.durationString)
+            .accessibilityAdjustableAction { direction in
+                guard valid else { return }
+                switch direction {
+                case .increment: seek(min(displayed + 10, duration))
+                case .decrement: seek(max(displayed - 10, 0))
+                @unknown default: return
+                }
+                wakeUpControls()
+            }
+            .disabled(!valid)
+            Text(valid ? duration.durationString : "--:--").opacity(0.5)
+        }
+        .font(.system(size: 10, weight: .medium, design: .monospaced))
+        .foregroundColor(.white)
+        .lineLimit(1)
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
+        .transaction { $0.animation = nil }
+        .onChange(of: preview != nil) { _, active in
+            editing = active
+            wakeUpControls()
+        }
+        .onDisappear { editing = false }
+    }
+}
+#endif
+
 /// 系统播放器会话控制器：用于在页面内联与全屏视图间复用同一 AVPlayer，避免重复拉流
 @MainActor
 final class SystemPlayerSessionController: ObservableObject {
     let subtitles = SystemSubtitleController()
     let pictureInPicture = SystemPictureInPictureController()
+    #if os(iOS)
+    let seeker = SystemPlayerSeeker()
+    #endif
     var isActuallyPlaying: Bool { player?.timeControlStatus == .playing }
     fileprivate var player: AVPlayer?
     fileprivate var mediaURLString: String?
@@ -156,6 +371,13 @@ final class SystemPlayerSessionController: ObservableObject {
         mediaURLString = urlString
         mediaHeaders = headers
     }
+
+    #if os(iOS)
+    func pauseForInactivity() {
+        guard !pictureInPicture.isActive else { return }
+        player?.pause()
+    }
+    #endif
 
     /// 退出详情页时若正在画中画播放，保留播放器直到画中画结束再释放。
     func stopIfNotInPictureInPicture() {
@@ -216,7 +438,32 @@ struct PlayerView: View {
         return OfflinePlaybackPolicy.engine(for: URL(string: urlString), preferred: PlayerEngine.fromStoredValue(rawValue))
     }
     
+    #if os(iOS)
+    @Environment(\.playbackTabActive) private var tabActive
+    #endif
+
     var body: some View {
+        #if os(iOS)
+        // 隐藏标签页上的异步解析即使完成，也不能在后台创建新的播放实例。
+        Group {
+            if tabActive {
+                engineContent
+            } else {
+                Color.black
+            }
+        }
+        .onChange(of: tabActive) { _, active in
+            if !active {
+                systemController?.pauseForInactivity()
+                vlcController?.suspendForNavigation()
+            }
+        }
+        #else
+        engineContent
+        #endif
+    }
+
+    private var engineContent: some View {
         Group {
             switch selectedEngine {
             case .system:
@@ -332,7 +579,13 @@ struct AVPlayerContentView: View {
     @State private var osdOpacity: Double = 0
     @State private var osdTimer: Timer?
     @State private var isDraggingProgress = false
+    #if os(iOS)
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var localSeeker = SystemPlayerSeeker()
+    private var seeker: SystemPlayerSeeker { sharedController?.seeker ?? localSeeker }
+    #else
     @State private var draggingSeconds: Double = 0
+    #endif
     @State private var playerObservers: [NSKeyValueObservation] = []
     @State private var ownedSubtitles = SystemSubtitleController()
     @StateObject private var ownedPictureInPicture = SystemPictureInPictureController()
@@ -416,7 +669,7 @@ struct AVPlayerContentView: View {
         #if os(iOS)
         .overlay {
             PlayerGestureLayer(
-                onSeek: { offset in seek(by: offset) },
+                onSeek: { target in seek(to: target) },
                 onTogglePlayPause: { togglePlayPauseWithOSD() },
                 onToggleControls: { toggleControlsVisibility() },
                 onZoomChanged: { scale in
@@ -509,6 +762,13 @@ struct AVPlayerContentView: View {
             PlaybackSleepPreventer.shared.setPlaybackActive(isPlaying, owner: sleepPreventionOwner)
             #endif
         }
+        #if os(iOS)
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .background, !pictureInPicture.isActive else { return }
+            player?.pause()
+            reportProgress(for: player)
+        }
+        #endif
         .onChange(of: pipEnabled) { _, enabled in
             pictureInPicture.setEnabled(enabled)
         }
@@ -693,6 +953,13 @@ struct AVPlayerContentView: View {
     
     private func startPlayback(for player: AVPlayer) {
         let target = max(startPosition, 0)
+        #if os(iOS)
+        currentTime = target
+        duration = 0
+        lastProgressReportTime = -1
+        if target > 0 { seek(to: target) }
+        if scenePhase != .background { playAtPreferredRate(player) }
+        #else
         
         if target > 0 {
             let seekTime = CMTime(seconds: target, preferredTimescale: 600)
@@ -703,8 +970,9 @@ struct AVPlayerContentView: View {
         } else {
             playAtPreferredRate(player)
         }
+        #endif
     }
-    
+
     private func togglePlayPause() {
         guard let player = player else { return }
         if player.rate == 0 {
@@ -749,6 +1017,7 @@ struct AVPlayerContentView: View {
     private func wakeUpControls() {
         withAnimation { showControls = true }
         controlsTimer?.invalidate()
+        guard !isDraggingProgress else { return }
         controlsTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { _ in
             withAnimation(.easeOut(duration: 0.5)) {
                 showControls = false
@@ -790,18 +1059,35 @@ struct AVPlayerContentView: View {
     private func reportProgress(for player: AVPlayer?) {
         guard let player else { return }
         let current = player.currentTime().seconds
+        #if os(iOS)
+        guard player === self.player else { return }
+        if let raw = player.currentItem?.duration.seconds, raw.isFinite, raw > 0, duration != raw {
+            duration = raw
+        }
+        if let target = seeker.displayedTarget(for: player, sample: current) {
+            currentTime = target
+            return
+        }
+        #endif
         guard current.isFinite, current >= 0 else { return }
         
         subtitles.updateTime(current)
+        #if os(iOS)
+        // 拖动预览由手势独立持有，取消手势后立即恢复实际时间。
+        self.currentTime = current
+        #else
         if !isDraggingProgress {
             self.currentTime = current
             self.draggingSeconds = current
         }
+        #endif
         
+        #if os(macOS)
         let rawDuration = player.currentItem?.duration.seconds
         if let rawDuration, rawDuration.isFinite, rawDuration >= 0 {
             self.duration = rawDuration
         }
+        #endif
         if lastProgressReportTime < 0 || abs(current - lastProgressReportTime) >= 0.9 {
             lastProgressReportTime = current
             onProgressChanged?(current, duration > 0 ? duration : nil)
@@ -830,41 +1116,11 @@ struct AVPlayerContentView: View {
             #if os(iOS)
             // iOS: 紧凑单行布局 — 进度条在上，按钮在下紧贴
             // 进度条行
-            HStack(spacing: 8) {
-                Text(currentTime.durationString)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.8))
-                    .lineLimit(1)
-                
-                Slider(
-                    value: Binding(
-                        get: { isDraggingProgress ? draggingSeconds : currentTime },
-                        set: { 
-                            draggingSeconds = $0
-                            wakeUpControls()
-                        }
-                    ),
-                    in: 0...progressUpperBound,
-                    onEditingChanged: { editing in
-                        isDraggingProgress = editing
-                        wakeUpControls()
-                        if !editing {
-                            seek(to: draggingSeconds)
-                        }
-                    }
-                )
-                .accentColor(.white)
-                .disabled(duration <= 0)
-                
-                Text(duration.durationString)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.5))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 8)
-            .padding(.bottom, 4)
-            
+            PlayerProgressBar(current: currentTime, duration: duration,
+                              editing: $isDraggingProgress, wakeUpControls: wakeUpControls,
+                              seek: { seek(to: $0) })
+                .id(urlString)
+
             // 控制按钮行 — 紧凑排列
             HStack(spacing: 0) {
                 // 左：倍速
@@ -1238,6 +1494,19 @@ struct AVPlayerContentView: View {
         player.playImmediately(atRate: normalized)
     }
 
+    #if os(iOS)
+    private func seek(to seconds: Double) {
+        guard let player else { return }
+        seeker.seek(player, to: seconds) { reportProgress(for: player) }
+        reportProgress(for: player)
+    }
+
+    private func seek(by offset: Double) {
+        guard let player else { return }
+        seeker.seek(player, by: offset) { reportProgress(for: player) }
+        reportProgress(for: player)
+    }
+    #else
     private func seek(to seconds: Double) {
         guard let player = player else { return }
         let time = CMTime(seconds: seconds, preferredTimescale: 600)
@@ -1263,6 +1532,8 @@ struct AVPlayerContentView: View {
             }
         }
     }
+
+    #endif
 
     private func adjustVolume(by delta: Double) {
         guard let player else { return }
