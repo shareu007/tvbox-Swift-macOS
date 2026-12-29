@@ -17,7 +17,7 @@ TVBox 将影视浏览、视频播放和离线下载放在同一个原生应用�
 | 平台 | 系统要求 | 下载 |
 | --- | --- | --- |
 | macOS | macOS 14+，Apple Silicon / Intel | [下载 DMG](https://github.com/shareu007/tvbox-Swift-macOS/releases/latest/download/TVBox-macOS.dmg) · [稳定版说明](https://github.com/shareu007/tvbox-Swift-macOS/releases/latest) |
-| iPhone / iPad | iOS / iPadOS 17+ | [下载 IPA](https://github.com/shareu007/tvbox-Swift-macOS/releases/download/ios-v1.2.0-build28/TVBox-iOS-iPadOS-1.2.0-build28-unsigned.ipa) · [预览版说明](https://github.com/shareu007/tvbox-Swift-macOS/releases/tag/ios-v1.2.0-build28) |
+| iPhone / iPad | iOS / iPadOS 17+ | [下载 IPA](https://github.com/shareu007/tvbox-Swift-macOS/releases/download/v1.3.0/TVBox-iOS-iPadOS-1.3.0-build33-unsigned.ipa) · [预览版说明](https://github.com/shareu007/tvbox-Swift-macOS/releases/tag/v1.3.0) |
 
 Mac 下载后打开 DMG，将应用拖入“应用程序”。iPhone / iPad 的 IPA 未签名，需要自行签名后侧载。完整安装说明见 [使用指南](docs/getting-started.md#安装)。
 
@@ -26,9 +26,9 @@ Mac 下载后打开 DMG，将应用拖入“应用程序”。iPhone / iPad 的 
 ## 功能
 
 - **发现与搜索**：浏览分类和首页推荐，按年份、地区、类型筛选，搜索不同来源的影视资源。
-- **播放与字幕**：切换线路、剧集与来源提供的字幕；Mac 另提供支持 VideoToolbox 硬解的 mpv 播放器和字幕时间偏移。
+- **播放与字幕**：切换线路、剧集、画中画播放与外挂/网盘分离字幕；支持 iOS 手势快捷键，Mac 另提供支持 VideoToolbox 硬解的 mpv 播放器和字幕时间偏移。
 - **离线观看**：批量选择剧集下载，暂停、继续或重试任务，完成后直接播放本地文件。
-- **收藏与续播**：保存想看的影片，通过播放历史继续观看。
+- **收藏、续播与同步**：保存想看的影片并通过播放历史继续观看，可选开启夸克网盘或 iCloud 跨设备同步历史与接口订阅。
 - **接口与直播**：支持 CMS JSON/XML、CatVod 脚本接口及直播列表。Mac 与移动端预览版均内置 CatVod 引擎。
 - **原生外观**：浅色、深色与跟随系统主题，适配桌面窗口、手机和平板。
 

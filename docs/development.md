@@ -4,10 +4,10 @@
 
 GitHub Release 可以包含不同平台的后续构建，下载前请查看文件名及版本说明。
 
-- macOS 1.2.0（build 26）：源码标签 [`v1.2.0`](https://github.com/shareu007/tvbox-Swift-macOS/tree/v1.2.0)。
-- iPhone / iPad 1.2.0（build 28）：源码标签 [`ios-v1.2.0-build28`](https://github.com/shareu007/tvbox-Swift-macOS/tree/ios-v1.2.0-build28)，包含移动端独立 CatVod 引擎。
+- macOS / iPhone / iPad 1.3.0（build 33）：源码标签 [`v1.3.0`](https://github.com/shareu007/tvbox-Swift-macOS/tree/v1.3.0)。
+- 历史版本 1.2.0：macOS 1.2.0（build 26）对应 [`v1.2.0`](https://github.com/shareu007/tvbox-Swift-macOS/tree/v1.2.0)；iPhone / iPad 1.2.0（build 28）对应 [`ios-v1.2.0-build28`](https://github.com/shareu007/tvbox-Swift-macOS/tree/ios-v1.2.0-build28)。
 
-Release 页面自动生成的 Source code 压缩包对应该页面的标签；1.2.0 页面后补的 iOS build 28 请使用上面的专用源码标签。
+Release 页面自动生成的 Source code 压缩包对应该页面的标签；如某发布页后补了独立构建，请使用对应的专用源码标签。
 
 ## 环境与工程
 
